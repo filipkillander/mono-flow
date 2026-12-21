@@ -1,0 +1,14 @@
+#!/bin/sh
+# mono-flow — the agent-facing entry point for the flow.
+# Installed by scripts/install-cli.sh from the canonical plugin repository.
+set -eu
+
+root="${MONO_FLOW_ROOT:-$HOME/.hermes}"
+cli="$root/mono-flow/lib/mono_flow_cli.py"
+
+if [ ! -f "$cli" ]; then
+  echo "mono-flow: CLI is not installed at $cli (run scripts/install-cli.sh)" >&2
+  exit 127
+fi
+
+exec python3 "$cli" "$@"

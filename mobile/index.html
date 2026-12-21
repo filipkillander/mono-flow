@@ -1,0 +1,1029 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="color-scheme" content="dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Mono-flow">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
+<title>Mono-flow</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121820;
+    --panel-2: #0e141b;
+    --line: #223041;
+    --line-soft: #1a2532;
+    --text: #e6edf3;
+    --muted: #8b98a8;
+    --faint: #5d6b7c;
+    --accent: #7ee787;
+    --accent-2: #58d6c7;
+    --amber: #f0b429;
+    --danger: #ff7b72;
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+  body {
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    padding: env(safe-area-inset-top) 0 calc(28px + env(safe-area-inset-bottom));
+  }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 0 16px; }
+  header.top {
+    position: sticky; top: 0; z-index: 10;
+    padding: calc(14px + env(safe-area-inset-top)) 0 12px;
+    background: rgba(11, 15, 20, .88);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .top-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .kicker {
+    font-size: 10px; font-weight: 800; letter-spacing: .18em; color: var(--accent-2);
+    text-transform: uppercase; margin-bottom: 4px;
+  }
+  h1 { font-size: 21px; line-height: 1.2; margin: 0; letter-spacing: -.02em; }
+  .refresh {
+    flex: 0 0 auto; width: 42px; height: 42px; border-radius: 14px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    font-size: 20px; line-height: 1; display: grid; place-items: center;
+  }
+  .refresh:active { transform: scale(.96); }
+  .stats { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+  .bell { position: relative; }
+  .bell svg { width: 22px; height: 22px; display: block; }
+  .bell[data-state="on"] { color: var(--accent); border-color: var(--accent); }
+  .bell[data-state="blocked"] { color: var(--danger); border-color: #4a2525; }
+  .bell .dot {
+    position: absolute; right: 8px; top: 8px; width: 6px; height: 6px;
+    border-radius: 999px; background: var(--danger); display: none;
+  }
+  .bell[data-state="blocked"] .dot { display: block; }
+  .keyhint {
+    display: none; margin-top: 8px; color: var(--muted); font-size: 11.5px;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .keyhint { display: block; }
+  }
+  .refresh { font-size: 23px; }
+  .card.focused {
+    outline: 2px solid var(--accent-2); outline-offset: 2px;
+    border-color: #2f6b62;
+  }
+  .pill {
+    font-size: 12px; font-weight: 650; color: var(--muted);
+    border: 1px solid var(--line); background: var(--panel-2);
+    padding: 6px 10px; border-radius: 999px;
+  }
+  .pill strong { color: var(--text); font-weight: 800; }
+  .tabs {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    margin: 14px 0 6px; padding: 4px; border: 1px solid var(--line);
+    background: var(--panel-2); border-radius: 14px;
+  }
+  .tab {
+    appearance: none; border: 0; background: transparent; color: var(--muted);
+    font: inherit; font-weight: 700; padding: 10px 8px; border-radius: 11px;
+    display: flex; align-items: center; justify-content: center; gap: 7px;
+  }
+  .tab .n {
+    font-size: 11px; font-weight: 800; color: var(--faint);
+    background: var(--panel); border: 1px solid var(--line-soft);
+    padding: 1px 6px; border-radius: 999px;
+  }
+  .tab.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 0 rgba(255,255,255,.03) inset; }
+  .tab.active .n { color: var(--bg); background: var(--accent); border-color: var(--accent); }
+  main { padding-top: 10px; }
+  .card {
+    background: linear-gradient(180deg, rgba(255,255,255,.018), transparent 120px), var(--panel);
+    border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 16px 15px 14px; margin: 12px 0;
+    box-shadow: 0 10px 30px rgba(0,0,0,.18);
+  }
+  .card.prio-3 { border-color: #3a2a1c; }
+  .meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 10px; }
+  .avatar {
+    flex: 0 0 auto; width: 28px; height: 28px; border-radius: 9px;
+    display: grid; place-items: center; font-size: 11.5px; font-weight: 800;
+    letter-spacing: .02em; color: var(--accent-2);
+    background: rgba(88, 214, 199, .12); border: 1px solid rgba(88, 214, 199, .28);
+  }
+  .who { color: var(--text); font-weight: 700; font-size: 12.5px; }
+  .tag {
+    font-size: 10px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--muted); border: 1px solid var(--line); background: var(--panel-2);
+    padding: 3px 7px; border-radius: 7px;
+  }
+  .tag.agent { color: var(--accent-2); border-color: #1f3b3a; }
+  .tag.high { color: var(--amber); border-color: #3a2f1a; }
+  .tag.warning { color: var(--amber); border-color: #3a2f1a; }
+  .tag.critical { color: #ff8a85; border-color: #4a2222; }
+  .card.notice { border-left: 3px solid var(--line); }
+  .card.notice.info { border-left-color: var(--accent-2); }
+  .card.notice.warning { border-left-color: var(--amber); }
+  .card.notice.critical { border-left-color: #ff8a85; }
+  .card.notice.read { opacity: .62; }
+  .card.notice .facts { margin: 9px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+  .notice-read {
+    margin-left: auto; font: inherit; font-size: 11px; font-weight: 700;
+    color: var(--muted); background: var(--panel-2); border: 1px solid var(--line);
+    padding: 4px 9px; border-radius: 999px; cursor: pointer;
+  }
+  .notice-read:disabled { opacity: .5; }
+  .age { margin-left: auto; font-size: 11px; color: #7a8796; white-space: nowrap; }
+  .q { word-break: break-word; font-size: 15px; line-height: 1.5; }
+  .rich { word-break: break-word; }
+  .rich p { margin: 6px 0 0; }
+  .rich > :first-child { margin-top: 0; }
+  .rich .lead { margin: 8px 0 0; font-size: 12px; font-weight: 800; color: var(--text); letter-spacing: .01em; }
+  .rich ul, .rich ol { margin: 6px 0 0; padding-left: 20px; }
+  .rich li { margin-top: 5px; }
+  .rich li:first-child { margin-top: 0; }
+  .rich strong { color: var(--text); }
+  .reason {
+    margin: 10px 0 0; font-size: 12.5px; color: var(--muted);
+    border-left: 2px solid var(--line); padding-left: 10px;
+    white-space: pre-line;
+  }
+  .reason .rich { margin-top: 4px; white-space: normal; }
+  .reason b { color: var(--text); }
+  .brief {
+    margin: 10px 0 0; padding: 10px 12px; font-size: 13px; line-height: 1.55;
+    color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line-soft); border-left: 2px solid var(--line);
+    border-radius: 10px; word-break: break-word;
+  }
+  .brief p { margin: 8px 0 0; }
+  .brief > :first-child, .brief details > :first-child { margin-top: 0; }
+  .brief .lead { margin: 10px 0 0; font-size: 12px; font-weight: 800; color: var(--text); letter-spacing: .01em; }
+  .brief ul, .brief ol { margin: 6px 0 0; padding-left: 20px; }
+  .brief li { margin-top: 5px; }
+  .brief li:first-child { margin-top: 0; }
+  .brief strong { color: var(--text); }
+  .brief details.more { margin-top: 8px; }
+  .brief details.more summary { color: var(--accent-2); font-size: 12px; font-weight: 700; cursor: pointer; }
+  .brief details.more > *:not(summary) { margin-top: 8px; }
+  .opt .detail { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+  .backlink {
+    display: inline-flex; align-items: center; gap: 6px; margin: 4px 0 2px;
+    color: var(--muted); font-size: 12.5px; text-decoration: none;
+    border: 1px solid var(--line); background: var(--panel-2);
+    padding: 6px 10px; border-radius: 999px;
+  }
+  .backlink:hover { color: var(--text); border-color: var(--line); }
+  body.card-only .stats, body.card-only .tabs, body.card-only .keyhint { display: none; }
+  body.card-only main { padding-top: 16px; }
+  .ctx {
+    position: fixed; z-index: 40; min-width: 224px; padding: 6px;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 14px; box-shadow: 0 18px 50px rgba(0,0,0,.45);
+  }
+  .ctx[hidden] { display: none; }
+  .ctx button {
+    appearance: none; width: 100%; display: flex; align-items: center; gap: 10px;
+    text-align: left; color: var(--text); background: transparent; border: 0;
+    border-radius: 10px; padding: 10px 11px; font: inherit; font-size: 13px;
+  }
+  .ctx button:hover, .ctx button:focus-visible {
+    background: var(--panel-2); outline: none;
+  }
+  .ctx .glyph {
+    width: 22px; color: var(--accent-2); font-size: 15px; text-align: center;
+    flex: 0 0 auto;
+  }
+  .ctx .sub { display: block; color: var(--faint); font-size: 10.5px; margin-top: 1px; }
+  .options { display: grid; gap: 8px; margin-top: 14px; }
+  .opt {
+    appearance: none; width: 100%; text-align: left; font: inherit;
+    color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line); border-radius: 13px;
+    padding: 11px 12px; display: flex; align-items: center; gap: 10px;
+    transition: border-color .12s ease, background .12s ease;
+  }
+  .opt:active { transform: scale(.99); }
+  .opt .letter {
+    flex: 0 0 auto; width: 24px; height: 24px; border-radius: 8px;
+    display: grid; place-items: center; font-size: 12px; font-weight: 800;
+    color: var(--muted); background: var(--panel); border: 1px solid var(--line);
+  }
+  .opt .body { flex: 1 1 auto; display: flex; flex-direction: column; gap: 5px; align-items: flex-start; }
+  .opt .label { flex: 0 0 auto; }
+  .opt .rec {
+    flex: 0 0 auto; font-size: 9.5px; font-weight: 900; letter-spacing: .05em;
+    text-transform: uppercase; color: var(--accent); background: #0f2218;
+    border: 1px solid #2a5a3a; padding: 3px 6px; border-radius: 6px;
+  }
+  .opt.selected { border-color: var(--accent); background: #101d16; }
+  .opt.selected .letter { color: var(--bg); background: var(--accent); border-color: var(--accent); }
+  textarea {
+    width: 100%; min-height: 60px; resize: vertical; margin-top: 10px;
+    color: var(--text); background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 13px; padding: 11px 12px; font: inherit; line-height: 1.4;
+  }
+  textarea::placeholder { color: #7a8796; }
+  textarea:focus, .opt:focus-visible, .refresh:focus-visible, .tab:focus-visible {
+    outline: 2px solid var(--accent-2); outline-offset: 2px;
+  }
+  .submit {
+    appearance: none; width: 100%; margin-top: 10px; border: 0;
+    border-radius: 13px; padding: 12px 14px; font: inherit; font-weight: 850;
+    color: #04110a; background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  }
+  .submit:active { transform: scale(.99); }
+  .submit[disabled] { opacity: .55; }
+  .err { color: var(--danger); font-size: 12.5px; margin-top: 8px; min-height: 1em; }
+  .answered { opacity: .82; }
+  .answer {
+    margin-top: 12px; padding: 11px 12px; border-radius: 13px;
+    background: #0c1a12; border: 1px solid #1d3a28; color: #c9f7d4;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .answer .who { display: block; font-size: 10px; font-weight: 800; letter-spacing: .08em;
+    text-transform: uppercase; color: #6fcf8b; margin-bottom: 4px; }
+  .stamp { margin-top: 7px; color: var(--faint); font-size: 10.5px; }
+  .empty {
+    text-align: center; color: var(--muted); padding: 54px 20px;
+    border: 1px dashed var(--line); border-radius: var(--radius); margin-top: 18px;
+  }
+  .empty .big { font-size: 30px; margin-bottom: 10px; }
+  .empty strong { color: var(--text); display: block; margin-bottom: 4px; }
+  .toast {
+    position: fixed; left: 50%; bottom: calc(22px + env(safe-area-inset-bottom));
+    transform: translate(-50%, 20px); opacity: 0; pointer-events: none;
+    background: #10231a; color: #c9f7d4; border: 1px solid #235338;
+    padding: 10px 14px; border-radius: 12px; font-size: 13px; font-weight: 700;
+    transition: opacity .18s ease, transform .18s ease; z-index: 20;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .skeleton {
+    height: 132px; border-radius: var(--radius); margin: 12px 0;
+    background: linear-gradient(100deg, var(--panel) 30%, #182231 50%, var(--panel) 70%);
+    background-size: 200% 100%; animation: shimmer 1.2s infinite;
+  }
+  @keyframes shimmer { to { background-position: -200% 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <div class="top-row">
+      <div>
+        <div class="kicker">Mono-flow</div>
+        <h1>One flow for everything waiting on you.</h1>
+      </div>
+      <div class="actions">
+        <button class="refresh bell" id="bell" aria-label="Notifications" aria-pressed="false" title="Notifications">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
+               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/>
+            <path d="M10 21h4"/>
+          </svg>
+          <span class="dot" aria-hidden="true"></span>
+        </button>
+        <button class="refresh" id="refresh" aria-label="Refresh">↻</button>
+      </div>
+    </div>
+    <div class="stats" id="stats"></div>
+    <nav class="tabs" aria-label="View">
+      <button class="tab active" data-view="open">Waiting <span class="n" id="n-open">0</span></button>
+      <button class="tab" data-view="answered">Answered <span class="n" id="n-answered">0</span></button>
+      <button class="tab" data-view="notices">Notices <span class="n" id="n-notices">0</span></button>
+    </nav>
+    <div class="keyhint">↑↓ browse · 1-9 select · ↵ send</div>
+  </div>
+</header>
+
+<main class="wrap" id="list">
+  <div class="skeleton"></div>
+  <div class="skeleton"></div>
+  <div class="skeleton"></div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<div class="ctx" id="ctx" role="menu" aria-label="Card actions" hidden>
+  <button type="button" role="menuitem" data-ctx-action="tab">
+    <span class="glyph" aria-hidden="true">↗</span>
+    <span>Open in new tab<span class="sub">⌘-click does the same</span></span>
+  </button>
+  <button type="button" role="menuitem" data-ctx-action="window">
+    <span class="glyph" aria-hidden="true">▣</span>
+    <span>Open in its own window<span class="sub">One focused card</span></span>
+  </button>
+</div>
+
+<script>
+(() => {
+  const state = { view: 'open', data: null, selected: Object.create(null), drafts: Object.create(null), busy: Object.create(null), focusCard: '', cardOnly: '' };
+  const match = location.pathname.match(/^\/card\/([^/]+)\/?$/);
+  if (match) {
+    try { state.cardOnly = decodeURIComponent(match[1]); } catch (_) { state.cardOnly = match[1]; }
+  }
+  const list = document.getElementById('list');
+  const stats = document.getElementById('stats');
+  const toast = document.getElementById('toast');
+  const nOpen = document.getElementById('n-open');
+  const nAnswered = document.getElementById('n-answered');
+  const nNotices = document.getElementById('n-notices');
+  const bell = document.getElementById('bell');
+  const ctx = document.getElementById('ctx');
+  let ctxCard = '';
+  let swRegistration = null;
+  let pushPublicKey = '';
+  let pushState = 'off';
+  let toastTimer = 0;
+
+  const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+
+  const age = (seconds) => {
+    const s = Math.max(0, Number(seconds) || 0);
+    if (s < 60) return 'now';
+    if (s < 3600) return Math.floor(s / 60) + ' min';
+    if (s < 86400) return Math.floor(s / 3600) + ' h';
+    return Math.floor(s / 86400) + ' d';
+  };
+
+  const initials = (value) => String(value || '?').replace(/^@/, '').slice(0, 2).toUpperCase();
+
+  // A card's background is structured text, not a wall: a blank line separates
+  // paragraphs, "- " becomes a bullet list, "1. " a numbered list and a short line
+  // ending in a colon becomes a bold lead-in. Long background is collapsed.
+  const BRIEF_PREVIEW_CHARS = 320;
+  const BRIEF_PREVIEW_ITEMS = 5;
+  const BULLET_LINE = /^\s*[-–—•*]\s+(\S.*)$/;
+  const ORDERED_LINE = /^\s*(\d{1,2})[.)]\s+(\S.*)$/;
+
+  function briefBlocks(text) {
+    const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+    const blocks = [];
+    let list = null;
+    const flush = () => { if (list) { blocks.push(list); list = null; } };
+    lines.forEach((raw) => {
+      const line = raw.trim();
+      if (!line) { flush(); return; }
+      let match = line.match(BULLET_LINE);
+      if (match) {
+        if (!list || list.kind !== 'ul') { flush(); list = { kind: 'ul', items: [] }; }
+        list.items.push(match[1].trim());
+        return;
+      }
+      match = line.match(ORDERED_LINE);
+      if (match) {
+        if (!list || list.kind !== 'ol') { flush(); list = { kind: 'ol', items: [] }; }
+        list.items.push(match[2].trim());
+        return;
+      }
+      flush();
+      blocks.push({ kind: line.length <= 90 && line.endsWith(':') ? 'lead' : 'p', text: line });
+    });
+    flush();
+    return blocks;
+  }
+
+  const blockChars = (block) => (block.items
+    ? block.items.reduce((total, item) => total + item.length + 2, 0)
+    : block.text.length);
+
+  const shortenBlock = (block) => {
+    if (!block.items || block.items.length <= BRIEF_PREVIEW_ITEMS) return block;
+    return { kind: block.kind, items: block.items.slice(0, BRIEF_PREVIEW_ITEMS), hidden: block.items.length - BRIEF_PREVIEW_ITEMS };
+  };
+
+  function briefPreview(blocks) {
+    const shown = [];
+    let used = 0;
+    let listShown = false;
+    for (let index = 0; index < blocks.length; index += 1) {
+      const block = shortenBlock(blocks[index]);
+      const size = blockChars(block);
+      const first = shown.length === 0;
+      // A lead-in must not stand alone: better a few items than a heading
+      // without content.
+      const afterLead = !first && shown[shown.length - 1].kind === 'lead';
+      // The first list is the structure the reader needs on the card: never
+      // hide it behind the toggle just because an opening paragraph used the budget.
+      const firstList = Boolean(block.items) && !listShown;
+      if (!first && !afterLead && !firstList && used + size > BRIEF_PREVIEW_CHARS) break;
+      shown.push(block);
+      used += size;
+      if (block.items) listShown = true;
+    }
+    return shown;
+  }
+
+  const briefInline = (text) => esc(text).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+  function briefBlockHtml(block) {
+    if (block.kind === 'ul' || block.kind === 'ol') {
+      const items = block.items.map((item) => `<li>${briefInline(item)}</li>`).join('');
+      return `<${block.kind}>${items}</${block.kind}>`;
+    }
+    if (block.kind === 'lead') return `<p class="lead">${briefInline(block.text)}</p>`;
+    return `<p>${briefInline(block.text)}</p>`;
+  }
+
+  function briefHtml(text) {
+    const blocks = briefBlocks(text);
+    if (!blocks.length) return '';
+    const shown = briefPreview(blocks);
+    const head = shown.map(briefBlockHtml).join('');
+
+    // What did not fit: the rest of a truncated list first, then the blocks
+    // that came after.
+    const cut = shown.length ? blocks[shown.length - 1] : null;
+    const cutItems = cut && cut.items && cut.items.length > BRIEF_PREVIEW_ITEMS
+      ? cut.items.slice(BRIEF_PREVIEW_ITEMS)
+      : [];
+    const rest = blocks.slice(shown.length);
+    const restItems = cutItems.length
+      ? `<${cut.kind}>${cutItems.map((item) => `<li>${briefInline(item)}</li>`).join('')}</${cut.kind}>`
+      : '';
+    const restHtml = restItems + rest.map(briefBlockHtml).join('');
+
+    const more = restHtml
+      ? `<details class="more"><summary>Show full background</summary>${restHtml}</details>`
+      : '';
+    return `<div class="brief">${head}${more}</div>`;
+  }
+
+  // A text field outside the background (question, option detail, notice body)
+  // is rendered with the same block structure, never truncated.
+  const blocksHtml = (text) => briefBlocks(text).map(briefBlockHtml).join('');
+
+  const pad = (value) => String(value).padStart(2, '0');
+  const when = (card) => {
+    if (card && card.shown) return card.shown;
+    const raw = card && Number(card.created_at);
+    if (!raw) return '';
+    const d = new Date(raw * 1000);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  const optionsOf = (card) => (card.options || []).map((opt) => {
+    if (typeof opt === 'string') return { label: opt, detail: '', recommended: opt === card.recommended };
+    return { label: String(opt.label || ''), detail: String(opt.detail || ''), recommended: Boolean(opt.recommended) };
+  }).filter((opt) => opt.label);
+
+  const priority = (card) => {
+    const p = Number(card.priority) || 0;
+    if (p >= 3) return { cls: 'high', label: 'High' };
+    if (p === 2) return { cls: '', label: 'Normal' };
+    return { cls: '', label: 'Low' };
+  };
+
+  const showToast = (text) => {
+    toast.textContent = text;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+  };
+
+  async function api(path, options) {
+    const response = await fetch(path, {
+      cache: 'no-store',
+      ...options,
+      headers: { 'Content-Type': 'application/json', ...(options && options.headers) }
+    });
+    if (!response.ok) {
+      let detail = response.status + '';
+      try { detail = (await response.json()).detail || detail; } catch (_) {}
+      throw new Error(detail);
+    }
+    return response.json();
+  }
+
+  function cardHtml(card, answered) {
+    const opts = optionsOf(card);
+    const prio = priority(card);
+    const selected = state.selected[card.id] || '';
+    const reason = card.recommendation_reason || card.single_reason || '';
+    const meta = [
+      card.agent ? `<span class="avatar" title="${esc(card.agent)}">${esc(initials(card.agent))}</span>` : '',
+      card.agent ? `<span class="who">@${esc(card.agent)}</span>` : '',
+      card.topic ? `<span class="tag">${esc(card.topic)}</span>` : '',
+      `<span class="tag ${prio.cls}">${prio.label}</span>`,
+      `<span class="age" title="${esc(card.age || '')}">${esc(when(card))}</span>`
+    ].join('');
+
+    const optionsHtml = opts.map((opt, index) => `
+      <button type="button" class="opt ${selected === opt.label ? 'selected' : ''}"
+              data-opt="${esc(opt.label)}" data-id="${esc(card.id)}">
+        <span class="letter">${index + 1}</span>
+        <span class="body">
+          <span class="label">${esc(opt.label)}</span>
+          ${opt.detail ? `<span class="detail rich">${blocksHtml(opt.detail)}</span>` : ''}
+          ${opt.recommended ? '<span class="rec">Recommended</span>' : ''}
+        </span>
+      </button>`).join('');
+
+    if (answered) {
+      const answerText = card.answer_choice || card.answer || '';
+      const extraText = card.answer && card.answer !== card.answer_choice ? card.answer : '';
+      return `<article class="card answered" data-card="${esc(card.id)}">
+        <div class="meta">${meta}</div>
+        <div class="q rich">${blocksHtml(card.question)}</div>
+        ${card.context ? briefHtml(card.context) : ''}
+        <div class="answer"><span class="who">Answer</span>${esc(answerText || 'Answered')}${extraText ? '<br><br>' + esc(extraText) : ''}</div>
+        ${card.answered_shown ? `<div class="stamp">Answered ${esc(card.answered_shown)}</div>` : ''}
+      </article>`;
+    }
+
+    return `<article class="card prio-${Number(card.priority) || 0}" data-card="${esc(card.id)}">
+      <div class="meta">${meta}</div>
+      <div class="q rich">${blocksHtml(card.question)}</div>
+      ${card.context ? briefHtml(card.context) : ''}
+      ${reason ? `<div class="reason"><b>Why:</b><div class="rich">${blocksHtml(reason)}</div></div>` : ''}
+      ${optionsHtml ? `<div class="options">${optionsHtml}</div>` : ''}
+      <textarea data-draft="${esc(card.id)}" placeholder="Or write your own answer…" rows="3"></textarea>
+      <button type="button" class="submit" data-submit="${esc(card.id)}">Answer</button>
+      <div class="err" data-err="${esc(card.id)}"></div>
+    </article>`;
+  }
+
+  function noticeHtml(notice) {
+    const sev = notice.severity === 'critical' ? 'critical' : notice.severity === 'warning' ? 'warning' : 'info';
+    const label = sev === 'critical' ? 'Critical' : sev === 'warning' ? 'Warning' : 'Info';
+    const unread = notice.unread !== false && !notice.read_at;
+    const facts = (notice.facts || []).map((fact) => `<li>${esc(fact)}</li>`).join('');
+    return `<article class="card notice ${sev}${unread ? '' : ' read'}" data-notice="${esc(notice.id)}">
+      <div class="meta">
+        <span class="tag ${sev}">${label}</span>
+        <span class="who">${esc(notice.source || 'notice')}</span>
+        <span class="age">${esc(notice.age || '')}</span>
+        ${unread ? `<button type="button" class="notice-read" data-notice-read="${esc(notice.id)}">Mark as read</button>` : ''}
+      </div>
+      <div class="q rich">${blocksHtml(notice.title)}</div>
+      ${notice.body ? `<div class="brief">${blocksHtml(notice.body)}</div>` : ''}
+      ${facts ? `<ul class="facts">${facts}</ul>` : ''}
+      ${notice.action ? `<p class="reason"><b>Do:</b> ${esc(notice.action)}</p>` : ''}
+    </article>`;
+  }
+
+  function emptyHtml() {
+    if (state.view === 'answered') {
+      return '<div class="empty"><div class="big">🗂️</div><strong>No answered cards yet.</strong>When you answer, they land here.</div>';
+    }
+    if (state.view === 'notices') {
+      return '<div class="empty"><div class="big">🔔</div><strong>No notices.</strong>Receipts and alerts from jobs land here instead of in a chat channel.</div>';
+    }
+    return '<div class="empty"><div class="big">🌙</div><strong>Nothing is waiting right now.</strong>The flow is empty. Enjoying it?</div>';
+  }
+
+  function applyFocus() {
+    list.querySelectorAll('.card.focused').forEach((node) => node.classList.remove('focused'));
+    if (!state.focusCard) return;
+    const card = list.querySelector(`[data-card="${CSS.escape(state.focusCard)}"]`);
+    if (!card || card.classList.contains('answered')) {
+      state.focusCard = '';
+      return;
+    }
+    card.classList.add('focused');
+  }
+
+  function focusCard(cardId) {
+    if (!cardId) return;
+    state.focusCard = cardId;
+    applyFocus();
+    const card = list.querySelector(`[data-card="${CSS.escape(cardId)}"]`);
+    if (card) card.scrollIntoView({ block: 'nearest' });
+  }
+
+  function restoreDrafts(focusDraft) {
+    list.querySelectorAll('textarea[data-draft]').forEach((node) => {
+      const saved = state.drafts[node.dataset.draft];
+      if (saved !== undefined && node.value !== saved) node.value = saved;
+    });
+    if (!focusDraft) return;
+    const node = list.querySelector(`textarea[data-draft="${CSS.escape(focusDraft.id)}"]`);
+    if (!node) return;
+    node.focus();
+    try {
+      node.setSelectionRange(focusDraft.start, focusDraft.end);
+    } catch (_) {}
+  }
+
+  function render() {
+    const active = document.activeElement;
+    const focusDraft = active && active.matches && active.matches('textarea[data-draft]')
+      ? { id: active.dataset.draft, start: active.selectionStart, end: active.selectionEnd }
+      : null;
+    const data = state.data || {};
+    const counts = data.counts || {};
+    const open = data.open || [];
+    const answered = data.answered || [];
+    const notices = (data.notices || []).concat((data.notices_read || []).filter((item) => !item.unread));
+    nOpen.textContent = counts.open ?? open.length;
+    nAnswered.textContent = counts.answered ?? answered.length;
+    nNotices.textContent = counts.notices_unread ?? (data.notices || []).length;
+    const noticesUnread = counts.notices_unread ?? 0;
+    stats.innerHTML = `
+      <span class="pill"><strong>${counts.open ?? open.length}</strong> waiting</span>
+      <span class="pill"><strong>${noticesUnread}</strong> notice${noticesUnread === 1 ? '' : 's'}</span>
+      <span class="pill"><strong>${counts.answered_today ?? 0}</strong> today</span>
+      ${counts.parked ? `<span class="pill"><strong>${counts.parked}</strong> parked</span>` : ''}
+    `;
+
+    document.body.classList.toggle('card-only', Boolean(state.cardOnly));
+    if (state.cardOnly) {
+      const card = open.concat(answered).find((item) => item.id === state.cardOnly);
+      const back = '<a class="backlink" href="/">← The whole flow</a>';
+      list.innerHTML = card
+        ? back + cardHtml(card, card.status === 'answered')
+        : back + '<div class="empty"><div class="big">🔎</div><strong>The card no longer exists.</strong>It may be closed or gone from the flow.</div>';
+      state.focusCard = card && card.status !== 'answered' ? card.id : '';
+      applyFocus();
+      restoreDrafts(focusDraft);
+      return;
+    }
+
+    const cards = state.view === 'open' ? open : state.view === 'answered' ? answered : notices;
+    list.innerHTML = cards.length
+      ? cards.map((card) => (state.view === 'notices' ? noticeHtml(card) : cardHtml(card, state.view === 'answered'))).join('')
+      : emptyHtml();
+
+    document.querySelectorAll('.tab').forEach((tab) => {
+      tab.classList.toggle('active', tab.dataset.view === state.view);
+    });
+    applyFocus();
+    restoreDrafts(focusDraft);
+  }
+
+  async function load(showSkeleton) {
+    if (showSkeleton && !state.data) {
+      list.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
+    }
+    try {
+      state.data = await api('/api/flow');
+      render();
+    } catch (error) {
+      list.innerHTML = `<div class="empty"><div class="big">⚠️</div><strong>Could not load the flow.</strong>${esc(error.message)}<br><br>Pull down or tap ↻.</div>`;
+    }
+  }
+
+  async function answer(cardId) {
+    if (state.busy[cardId]) return;
+    const card = list.querySelector(`[data-card="${CSS.escape(cardId)}"]`);
+    const draft = card ? card.querySelector(`[data-draft="${CSS.escape(cardId)}"]`) : null;
+    const err = card ? card.querySelector(`[data-err="${CSS.escape(cardId)}"]`) : null;
+    const text = draft ? draft.value.trim() : '';
+    const choice = state.selected[cardId] || '';
+    if (!choice && !text) {
+      if (err) err.textContent = 'Choose an option or write your own answer.';
+      return;
+    }
+    const openCards = Array.from(list.querySelectorAll('.card[data-card]:not(.answered)'));
+    const currentIndex = openCards.findIndex((node) => node.dataset.card === cardId);
+    const nextId = (openCards[currentIndex + 1] || openCards[currentIndex - 1] || {}).dataset?.card || '';
+    state.busy[cardId] = true;
+    const button = card ? card.querySelector(`[data-submit="${CSS.escape(cardId)}"]`) : null;
+    if (button) { button.disabled = true; button.textContent = 'Saving…'; }
+    if (err) err.textContent = '';
+    try {
+      await api('/api/answer', {
+        method: 'POST',
+        body: JSON.stringify({ id: cardId, choice, text })
+      });
+      showToast('Answer saved');
+      delete state.selected[cardId];
+      delete state.drafts[cardId];
+      await load(false);
+      if (nextId) focusCard(nextId);
+    } catch (error) {
+      if (err) err.textContent = error.message;
+      if (button) { button.disabled = false; button.textContent = 'Answer'; }
+    } finally {
+      delete state.busy[cardId];
+    }
+  }
+
+  function cardUrl(cardId) {
+    return '/card/' + encodeURIComponent(cardId);
+  }
+
+  function openCard(cardId, mode) {
+    if (!cardId) return;
+    const url = cardUrl(cardId);
+    const win = mode === 'window'
+      ? window.open(url, 'mono-flow-card-' + cardId, 'popup=yes,width=620,height=860')
+      : window.open(url, '_blank');
+    if (!win) {
+      showToast('Allow popups to open the card.');
+      return;
+    }
+    try { win.opener = null; } catch (_) {}
+  }
+
+  function hideCtx() {
+    ctx.hidden = true;
+    ctxCard = '';
+  }
+
+  function showCtx(cardId, x, y) {
+    ctxCard = cardId;
+    ctx.hidden = false;
+    ctx.style.left = '0px';
+    ctx.style.top = '0px';
+    const rect = ctx.getBoundingClientRect();
+    ctx.style.left = Math.max(8, Math.min(x, innerWidth - rect.width - 8)) + 'px';
+    ctx.style.top = Math.max(8, Math.min(y, innerHeight - rect.height - 8)) + 'px';
+    const first = ctx.querySelector('[data-ctx-action="tab"]');
+    if (first) first.focus();
+  }
+
+  list.addEventListener('input', (event) => {
+    const draft = event.target.closest('textarea[data-draft]');
+    if (draft) state.drafts[draft.dataset.draft] = draft.value;
+  });
+
+  list.addEventListener('click', (event) => {
+    const cardNode = event.target.closest('.card');
+    const interactive = event.target.closest('button, textarea, input, select, a');
+    if (cardNode && cardNode.dataset.card && (event.metaKey || event.ctrlKey) && !interactive) {
+      event.preventDefault();
+      openCard(cardNode.dataset.card, 'tab');
+      return;
+    }
+    if (cardNode && cardNode.dataset.card && !cardNode.classList.contains('answered')) focusCard(cardNode.dataset.card);
+    const opt = event.target.closest('[data-opt]');
+    if (opt) {
+      const cardId = opt.dataset.id;
+      const label = opt.dataset.opt;
+      state.selected[cardId] = state.selected[cardId] === label ? '' : label;
+      const card = opt.closest('.card');
+      if (card) {
+        card.querySelectorAll('.opt').forEach((node) => {
+          node.classList.toggle('selected', node.dataset.opt === state.selected[cardId]);
+        });
+      }
+      opt.blur();
+      return;
+    }
+    const submit = event.target.closest('[data-submit]');
+    if (submit) answer(submit.dataset.submit);
+    const readBtn = event.target.closest('[data-notice-read]');
+    if (readBtn) {
+      readBtn.disabled = true;
+      readBtn.textContent = 'Saving…';
+      api('/api/notices/read', { method: 'POST', body: { id: readBtn.dataset.noticeRead } })
+        .then(() => load(false))
+        .catch((error) => {
+          readBtn.disabled = false;
+          readBtn.textContent = 'Mark as read';
+          toast.textContent = 'Could not mark the notice: ' + error.message;
+          toast.classList.add('show');
+        });
+    }
+  });
+
+  list.addEventListener('contextmenu', (event) => {
+    const card = event.target.closest('.card');
+    if (!card) return;
+    if (event.target.closest('textarea, input, select, a')) return;
+    event.preventDefault();
+    showCtx(card.dataset.card, event.clientX, event.clientY);
+  });
+
+  ctx.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-ctx-action]');
+    if (!button) return;
+    const cardId = ctxCard;
+    const mode = button.dataset.ctxAction;
+    hideCtx();
+    openCard(cardId, mode);
+  });
+
+  document.addEventListener('click', (event) => {
+    if (!ctx.hidden && !ctx.contains(event.target)) hideCtx();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !ctx.hidden) hideCtx();
+  });
+  window.addEventListener('scroll', hideCtx, true);
+  window.addEventListener('blur', hideCtx);
+
+  list.addEventListener('keydown', (event) => {
+    const draft = event.target.closest('textarea[data-draft]');
+    if (draft && event.key === 'Escape') {
+      draft.blur();
+      focusCard(draft.dataset.draft);
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    const target = event.target;
+    const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
+    if (['input', 'textarea', 'select', 'button', 'a'].includes(tag)) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (state.view !== 'open') return;
+    const cards = Array.from(list.querySelectorAll('.card[data-card]:not(.answered)'));
+    if (!cards.length) return;
+
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const current = cards.findIndex((node) => node.dataset.card === state.focusCard);
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      const next = current < 0
+        ? (delta > 0 ? 0 : cards.length - 1)
+        : (current + delta + cards.length) % cards.length;
+      focusCard(cards[next].dataset.card);
+      return;
+    }
+
+    if (!state.focusCard) return;
+    const card = list.querySelector(`[data-card="${CSS.escape(state.focusCard)}"]`);
+    if (!card) return;
+
+    if (/^[1-9]$/.test(event.key)) {
+      const options = card.querySelectorAll('.opt');
+      const option = options[Number(event.key) - 1];
+      if (option) {
+        event.preventDefault();
+        state.selected[state.focusCard] = option.dataset.opt;
+        card.querySelectorAll('.opt').forEach((node) => {
+          node.classList.toggle('selected', node.dataset.opt === option.dataset.opt);
+        });
+      }
+      return;
+    }
+
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      answer(state.focusCard);
+    }
+  });
+
+  document.querySelectorAll('.tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      state.view = tab.dataset.view;
+      state.focusCard = '';
+      tab.blur();
+      render();
+    });
+  });
+
+  document.getElementById('refresh').addEventListener('click', (event) => {
+    event.currentTarget.blur();
+    load(true);
+  });
+
+  const isIOS = () =>
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+  const isStandalone = () =>
+    window.navigator.standalone === true ||
+    window.matchMedia('(display-mode: standalone)').matches;
+
+  const needsHomeScreen = () => isIOS() && !isStandalone();
+
+  const pushSupported = () =>
+    'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+  function setBell(state, label) {
+    pushState = state;
+    bell.dataset.state = state;
+    bell.classList.toggle('on', state === 'on');
+    bell.setAttribute('aria-pressed', state === 'on' ? 'true' : 'false');
+    bell.title = label || 'Notifications';
+    bell.setAttribute('aria-label', label || 'Notifications');
+  }
+
+  function urlBase64ToUint8Array(base64String) {
+    const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(base64);
+    const output = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) output[i] = raw.charCodeAt(i);
+    return output;
+  }
+
+  async function refreshPush() {
+    if (!pushSupported()) {
+      setBell('unsupported', 'Notifications are not supported in this browser');
+      return;
+    }
+    if (needsHomeScreen()) {
+      setBell('help', 'Add Mono-flow to your Home Screen to get notifications');
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      setBell('blocked', isIOS()
+        ? 'Notifications are blocked in iOS Settings'
+        : 'Notifications are blocked in the browser');
+      return;
+    }
+    if (Notification.permission === 'granted') {
+      try {
+        const subscription = await swRegistration.pushManager.getSubscription();
+        setBell(subscription ? 'on' : 'off', subscription ? 'Notifications on' : 'Enable notifications');
+      } catch (_) {
+        setBell('off', 'Enable notifications');
+      }
+      return;
+    }
+    setBell('off', 'Enable notifications');
+  }
+
+  async function setupPush() {
+    if (!pushSupported()) {
+      setBell('unsupported', 'Notifications are not supported in this browser');
+      return;
+    }
+    try {
+      swRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      await navigator.serviceWorker.ready;
+    } catch (_) {
+      setBell('unsupported', 'Could not start the notification service');
+      return;
+    }
+    if (!needsHomeScreen()) {
+      try {
+        const data = await api('/api/push/public-key');
+        pushPublicKey = data.key || '';
+      } catch (_) {
+        setBell('unsupported', 'Notifications are not enabled on the server');
+        return;
+      }
+    }
+    await refreshPush();
+  }
+
+  async function enablePush() {
+    if (!pushPublicKey || !swRegistration) {
+      showToast('Notifications are not ready yet. Refresh the page.');
+      return;
+    }
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        showToast('Notifications denied');
+        await refreshPush();
+        return;
+      }
+      const subscription = await swRegistration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(pushPublicKey),
+      });
+      await api('/api/push/subscribe', {
+        method: 'POST',
+        body: JSON.stringify(subscription),
+      });
+      showToast('Notifications on');
+      await refreshPush();
+    } catch (error) {
+      showToast('Could not enable: ' + error.message);
+      await refreshPush();
+    }
+  }
+
+  bell.addEventListener('click', async () => {
+    bell.blur();
+    if (pushState === 'unsupported') {
+      showToast('Notifications are not supported in this browser.');
+      return;
+    }
+    if (pushState === 'help') {
+      showToast('Share, Add to Home Screen, open from the icon and tap the bell.');
+      return;
+    }
+    if (pushState === 'blocked') {
+      showToast(isIOS()
+        ? 'Settings, Mono-flow, Notifications'
+        : 'Allow notifications for this page in browser settings.');
+      return;
+    }
+    if (pushState === 'on') {
+      showToast('Notifications are on');
+      return;
+    }
+    await enablePush();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') load(false);
+  });
+  setInterval(() => {
+    if (document.visibilityState === 'visible') load(false);
+  }, 30000);
+
+  load(true);
+  setupPush();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "mono-flow",
+  "label": "Mono-flow",
+  "description": "One flow for questions, decisions and answers between you and your agents",
+  "icon": "Zap",
+  "version": "0.7.0",
+  "entry": "plugin.js",
+  "tab": {
+    "hidden": true
+  },
+  "api": "plugin_api.py"
+}

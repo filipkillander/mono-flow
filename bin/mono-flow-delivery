@@ -1,0 +1,28 @@
+#!/bin/sh
+# mono-flow delivery heartbeat: one supervised process per store.
+#
+# Run by the LaunchAgent ai.hermes.mono-flow-delivery. It takes
+# $HOME/.hermes/mono-flow/delivery.lock when it is free and otherwise waits for
+# the Desktop plugin's in-process heartbeat to go away, so exactly one
+# heartbeat runs at a time. The engine needs only the standard library; the
+# Hermes venv is selected later for the per-delivery websocket child.
+set -eu
+
+root="${MONO_FLOW_ROOT:-$HOME/.hermes}/mono-flow"
+engine="$root/lib/mono_flow_delivery.py"
+if [ ! -f "$engine" ]; then
+  echo "mono-flow delivery: engine is not installed at $engine (run scripts/install-cli.sh)" >&2
+  exit 127
+fi
+
+for candidate in "$HOME"/.hermes/tools/python-*/bin/python3 \
+                 /opt/homebrew/bin/python3 \
+                 /usr/local/bin/python3 \
+                 /usr/bin/python3; do
+  if [ -x "$candidate" ]; then
+    exec "$candidate" "$engine" "$@"
+  fi
+done
+
+echo "mono-flow delivery: no python3 interpreter found" >&2
+exit 127

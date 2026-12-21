@@ -1,0 +1,15 @@
+manifest_version: 1
+name: mono-flow
+label: Mono-flow
+version: 0.7.0
+description: One flow for questions, decisions, answers and notices between you and your agents.
+author: Filip Killander
+license: MIT
+homepage: https://github.com/filipkillander/mono-flow
+requires_hermes: ">=1.0.3"
+tags:
+  - desktop
+  - mobile
+  - flow
+  - decisions
+  - notifications
