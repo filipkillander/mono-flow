@@ -6,7 +6,7 @@
 name: mono-flow
 title: Mono-flow
 repo: https://github.com/filipkillander/mono-flow
-sha: "cc036921bf44bb4f1de7688d9a935f8447bebef8"
+sha: "b260d625a0105fd6ffcdcb1cee2c64dabdbd16e5"
 subdir: ""
 description: 'One flow for everything waiting on you: questions, decisions, permissions and
   notices from agents and workers. Agents post cards through the CLI or backend API; you
@@ -22,12 +22,12 @@ maintainer: Filip Killander
 tier: community
 category: desktop
 requires_hermes: ">=1.0.3"
-version: "0.7.0"
+version: "0.7.1"
 docs_url: https://github.com/filipkillander/mono-flow
-image: https://raw.githubusercontent.com/filipkillander/mono-flow/cc036921bf44bb4f1de7688d9a935f8447bebef8/assets/cover.png
+image: https://raw.githubusercontent.com/filipkillander/mono-flow/b260d625a0105fd6ffcdcb1cee2c64dabdbd16e5/assets/cover.png
 screenshots:
-  - https://raw.githubusercontent.com/filipkillander/mono-flow/cc036921bf44bb4f1de7688d9a935f8447bebef8/assets/screenshots/01-waiting.png
-  - https://raw.githubusercontent.com/filipkillander/mono-flow/cc036921bf44bb4f1de7688d9a935f8447bebef8/assets/screenshots/02-notices.png
+  - https://raw.githubusercontent.com/filipkillander/mono-flow/b260d625a0105fd6ffcdcb1cee2c64dabdbd16e5/assets/screenshots/01-waiting.png
+  - https://raw.githubusercontent.com/filipkillander/mono-flow/b260d625a0105fd6ffcdcb1cee2c64dabdbd16e5/assets/screenshots/02-notices.png
 readme: true
 platforms: []
 capabilities:
