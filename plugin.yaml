@@ -1,7 +1,7 @@
 manifest_version: 1
 name: mono-flow
 label: Mono-flow
-version: 0.7.0
+version: 0.7.1
 description: One flow for questions, decisions, answers and notices between you and your agents.
 author: Filip Killander
 license: MIT

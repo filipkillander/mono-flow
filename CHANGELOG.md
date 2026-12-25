@@ -4,6 +4,12 @@ All notable changes follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-25
+
+- Documentation: the README has a Requirements section and
+  `docs/catalog-entry.yaml` is pinned to the release commit. No code changed
+  from 0.7.0.
+
 ## 0.7.0 - 2026-12-21
 
 First public release: the repository carries no personal identifiers, channel

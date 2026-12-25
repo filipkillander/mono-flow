@@ -3,7 +3,7 @@
   "label": "Mono-flow",
   "description": "One flow for questions, decisions and answers between you and your agents",
   "icon": "Zap",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "entry": "plugin.js",
   "tab": {
     "hidden": true
