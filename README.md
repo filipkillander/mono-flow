@@ -118,6 +118,12 @@ scripts/verify.sh
 The verifier is isolated: it touches no live database, no network and no
 Hermes runtime.
 
+## Requirements
+
+Hermes Agent 1.0.3 or newer with Hermes Desktop (`requires_hermes: ">=1.0.3"`
+in `plugin.yaml`). The backend runs in the plugin host and the desktop half uses
+the Desktop plugin SDK.
+
 ## Install
 
 Desktop, from a clean `main` at the expected revision:
