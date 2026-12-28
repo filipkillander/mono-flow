@@ -4,6 +4,48 @@ All notable changes follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.8.1 - 2026-12-28
+
+- Second hardening pass: profile names are validated in `profile_home()` so
+  every named-profile entry point refuses a path; recovery consent must be the
+  JSON boolean `true` on both the Desktop API and the phone page (a string like
+  `"false"` no longer records consent); a cross-profile card with a picture is
+  refused in the core, not only in the CLI; `recover-card.py` only takes an
+  answered, unclosed, bound card whose delivery failed, claims with a fresh
+  `last_delivery_at` and `next_attempt_at=NULL`, restores state and consent on
+  any failure or unrecorded run, checks the final update's rowcount, logs
+  `--no-update` as `recovery_no_update`, and reads read-only for dry runs and
+  refusals; a reaped operator claim reverts the operator consent.
+- Hardening from the second review pass: a payload profile name is validated as
+  a plain name and never a path; a cross-profile card needs its own payload
+  session_id (the posting session is never reused) and cannot carry a picture;
+  the Desktop API and the CLI record their own surface (`desktop`, `cli`) and
+  the CLI has no consent flag, so an agent cannot claim a user surface;
+  `list_cards(profile=...)` and `claim_deliveries(profile=...)` read that
+  profile's own store; `_state_db()` uses the same profile resolver, so the
+  default profile's ledger is the root `state.db`; migrated and session-cleared
+  rows read `unbound`; `recover-card.py` opens the store through `core.connect()`
+  (migrating old stores), claims the card out of the queue, and reverts consent
+  if the run fails or is not recorded.
+- Default profile home: `deliver_ws.py` now uses `core.profile_home()`, so the
+  default profile resolves to the Hermes root instead of `profiles/default`.
+  `active_profile()` treats an explicit `HERMES_HOME` naming the root as the
+  default profile, even when another profile is the recorded active one.
+- Card binding: a card created without a verified session is marked `unbound`
+  (`session_unbound`), exposed as `unbound` in the card payload; a session that
+  is present must still verify against the profile's ledger.
+- Recovery consent: consent is accepted only from a user surface (`desktop` or
+  `mobile`) and recorded with `consent_recovery_via`; a CLI or agent answer
+  cannot give it. `scripts/recover-card.py` requires `--consent-recovery` and
+  records `consent_recovery_via = operator`; text in the card's answer is never
+  treated as consent.
+- Cross-profile cards: a card posted for another profile with
+  `consent_cross_profile` is written into the receiving profile's own store, so
+  it lands in that profile's queue and is claimed and delivered by that
+  profile's worker.
+- Schema version 6; tests for the default-profile home and ledger, cross-profile
+  delivery, unbound cards and `recover-card.py` consent.
+
 ## 0.8.0 - 2026-12-28
 
 The store, the queue and the delivery worker belong to the active profile. A

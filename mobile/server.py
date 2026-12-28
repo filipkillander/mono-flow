@@ -430,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
                 choice=choice,
                 text=text,
                 via="mobile",
-                allow_recovery=bool(payload.get("allow_recovery")),
+                allow_recovery=payload.get("allow_recovery") is True,
             )
         except core.ValidationError as exc:
             self._error(400, str(exc))

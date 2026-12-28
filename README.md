@@ -23,9 +23,11 @@ The mobile mirror of the same flow (the desktop panel uses the same cards):
   `/api/plugins/mono-flow`. Also owns the delivery heartbeat.
 - **Store:** one SQLite file per profile, in the profile's own Hermes home:
   `~/.hermes/profiles/<profile>/mono-flow/flow.db` (the default profile keeps
-  `~/.hermes/mono-flow/flow.db`). The queue, the worker and the Desktop page
-  default to the active profile, so a profile's flow shows that profile's cards
-  and answers reach that profile's sessions.
+  `~/.hermes/mono-flow/flow.db`; the Hermes root is the default profile's home,
+  even when another profile is the recorded active one). The queue, the worker
+  and the Desktop page default to the active profile. A card for another
+  profile needs explicit consent and is written into that profile's own store,
+  so it lands in the receiving profile's queue.
 - **CLI:** `lib/mono_flow_cli.py`, installed as
   `~/.hermes/mono-flow/bin/mono-flow`. This is how agents submit cards.
 - **Mobile:** `mobile/server.py`, a loopback server on `127.0.0.1:8943` serving
@@ -63,9 +65,16 @@ A card always carries:
 
 A card belongs to the profile that creates it. A card for another profile is
 refused unless the caller passes `consent_cross_profile: true`
-(`--consent-cross-profile`), and answering another profile's card needs
-`allow_cross_profile` (`--allow-cross-profile`). Answering never moves
-anything into another profile's queue.
+(`--consent-cross-profile`); it then lands in the receiving profile's own store
+and queue, is answered there like any other card, and needs its own session
+verified in that profile. `allow_cross_profile` (`--allow-cross-profile`) only
+covers a card of another profile found in this store (a legacy or foreign
+store). A card for another profile cannot carry a picture: the media directory
+belongs to the profile, so post the picture from that profile. A profile name
+is validated as a plain name (letters, digits, `.`, `_`, `-`), never a path.
+
+A card without a verified session is marked `unbound` (`session_unbound`) and
+its answer stays in the flow; nothing assumes it can be delivered.
 
 The CLI and the backend validate the same contract. An empty card or a card
 without free text cannot be created.
@@ -91,10 +100,25 @@ session to ping, and the answer stays in the flow. `audit` flags it as
 ### Consent for recovery
 
 A recovery run for an ended session is a new, billable Hermes turn. It starts
-only when the answer carried `allow_recovery: true` (`--allow-recovery`, or the
-checkbox in the Desktop panel and the mobile page, off by default). Without it
-the card ends as `undeliverable` with `recovery_not_consented`, and nothing is
+only when the answer carried `allow_recovery: true` (the checkbox in the
+Desktop panel or the mobile page, off by default; the CLI has no such flag).
+Consent is the user's and is accepted only from a user surface (`desktop` or
+`mobile`; recorded as `consent_recovery_via`), and each surface records itself:
+the Desktop API always records `desktop`, the phone page `mobile`, and a CLI
+answer is always recorded as `cli`, which cannot consent. Without consent the
+card ends as `undeliverable` with `recovery_not_consented`, and nothing is
 billed.
+
+`scripts/recover-card.py`, the manual operator tool for a stranded card that
+already failed delivery, refuses to run without `--consent-recovery`, and only
+takes an answered card whose delivery failed and that still has its session and
+is not closed. It claims the card out of the queue first (so nothing else runs
+it), records that consent as `consent_recovery_via = operator`, reverts the
+consent and restores the card if the run fails or is not recorded, and treats
+the card's answer text as an answer, never as consent. A claim left behind by a
+crashed operator run is reaped back as undeliverable with the consent reverted,
+so a later attempt needs a fresh decision. Surface consent must be the JSON
+boolean `true`, not a string such as `"false"`.
 
 ### Closing an answered card without delivery
 
@@ -289,9 +313,10 @@ What a user should know before installing:
 
 - **Local data it reads and writes.** One SQLite store per profile at
   `<profile home>/mono-flow/flow.db`. It also reads profile session ledgers
-  (`~/.hermes/profiles/<profile>/state.db`, read-only): `sessions.id` and
-  `sessions.source` to validate and label a card, and `messages` to confirm an
-  answer was admitted. It never rewrites a session transcript.
+  (`~/.hermes/profiles/<profile>/state.db`, and `~/.hermes/state.db` for the
+  default profile; read-only): `sessions.id` and `sessions.source` to validate
+  and label a card, and `messages` to confirm an answer was admitted. It never
+  rewrites a session transcript.
 - **How an answer is delivered.** The heartbeat (inside the backend, every
   `MONO_FLOW_TICK` seconds) calls Hermes' attended dashboard websocket
   (`session.resume` + `prompt.submit`) with the dashboard's own loopback session
@@ -311,8 +336,19 @@ What a user should know before installing:
   `PATH`, `HOME`, `TMPDIR`/`TEMP`/`TMP`, locale, `TERM`, `SSL_CERT_FILE`,
   `USER`, `LOGNAME`, `SHELL`, `LANG`, plus `HERMES_HOME`, `HERMES_PROFILE`,
   `HERMES_QUIET` and the plugin's own `MONO_FLOW_*` settings. `HERMES_HOME`
-  points at the target profile; provider keys, service tokens and the launcher's
-  session variables are not inherited. Verified with two profiles.
+  points at the target profile and is the Hermes root for the default profile;
+  provider keys, service tokens and the launcher's session variables are not
+  inherited. Verified with two profiles.
+- **Consent and profile scope.** A card belongs to the active profile; a card
+  for another profile needs `consent_cross_profile`, its own session verified in
+  that profile, and lands in that profile's own store, where its answer is
+  delivered; it cannot carry a picture. A card without a verified session is
+  marked `unbound`. Recovery consent is accepted only from a user surface
+  (`desktop` or `mobile`) and is recorded with `consent_recovery_via`; the
+  surface records itself (Desktop API `desktop`, phone page `mobile`, CLI
+  `cli`), so a CLI answer cannot consent. The operator tool `recover-card.py`
+  requires `--consent-recovery` and only runs on a card that already failed
+  delivery.
 - **Private core imports.** `scripts/deliver_ws.py` imports
   `hermes_cli.gateway_client` (`GatewayClient`, `GatewayClientError`,
   `GatewayRPCError`, `connect_gateway`). `hermes plugins validate` reports the

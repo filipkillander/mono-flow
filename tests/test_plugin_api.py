@@ -177,6 +177,15 @@ class PluginApiTests(unittest.TestCase):
         answered = self.api.post_answer(plain["id"], {"choice": "Yes"})
         self.assertEqual(answered["card"]["consent_recovery"], 0)
 
+    def test_answer_does_not_read_a_string_as_recovery_consent(self):
+        card = self.make_card()
+        result = self.api.post_answer(
+            card["id"], {"choice": "Yes", "allow_recovery": "false"}
+        )
+        self.assertEqual(result["card"]["consent_recovery"], 0)
+        self.assertEqual(result["card"]["consent_recovery_via"], "")
+        self.assertEqual(result["card"]["answered_via"], "desktop")
+
     def test_close_route_closes_an_undeliverable_card(self):
         card = self.make_card()
         self.core.answer_card(card["id"], choice="Yes")

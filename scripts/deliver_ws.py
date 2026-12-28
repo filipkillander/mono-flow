@@ -51,7 +51,6 @@ if str(_LIB) not in sys.path:
 import mono_flow_core as core  # noqa: E402
 
 REPO_ROOT = Path(os.environ.get("HERMES_AGENT_HOME") or (Path.home() / ".hermes" / "hermes-agent"))
-PROFILES_ROOT = Path(os.environ.get("MONO_FLOW_PROFILES_ROOT") or (Path.home() / ".hermes" / "profiles"))
 #: Optional chat target for mono-flow notices, passed to `hermes send --to`
 #: (for example `discord:<channel-id>`). Empty means no notice is sent.
 NOTIFY_CHANNEL = os.environ.get("MONO_FLOW_NOTIFY_CHANNEL", "").strip()
@@ -81,7 +80,13 @@ def _hermes_bin() -> str:
 
 
 def profile_home(profile: str) -> Path:
-    return PROFILES_ROOT / profile
+    """The profile's own Hermes home, from the core resolver.
+
+    The default profile lives in the Hermes root, not under ``profiles/``; one
+    resolver keeps the store, the child environment and this helper pointing
+    at the same directory.
+    """
+    return core.profile_home(profile)
 
 
 def card_ids_from_prompt(prompt: str) -> list[str]:

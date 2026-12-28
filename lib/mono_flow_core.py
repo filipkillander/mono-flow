@@ -42,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MAX_QUESTION = 1200
 MAX_CONTEXT = 4000
 MAX_OPTIONS = 8
@@ -74,8 +74,17 @@ MIN_REASON = 20
 # reason a later reader can judge.
 MIN_CLOSE_REASON = 10
 
+#: A profile name is a single directory name under the profiles root; it is
+#: never a path. This keeps a payload-supplied profile from steering
+#: ``profile_home()`` outside the Hermes tree.
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
 OPEN_STATUSES = ("open", "parked")
 VISIBLE_STATUSES = ("open", "answered", "parked", "dismissed", "expired")
+#: Surfaces where a person answers. Recovery consent (a new, billable Hermes
+#: turn) is the user's decision and is only accepted from these; an agent that
+#: answers through the CLI cannot consent on the user's behalf.
+RECOVERY_CONSENT_SURFACES = ("desktop", "mobile")
 
 
 class ValidationError(ValueError):
@@ -114,7 +123,16 @@ def active_profile() -> str:
     if not profile:
         home = (os.environ.get("HERMES_HOME") or "").strip()
         if home:
-            profile = Path(home).name
+            home_path = Path(home).expanduser()
+            # The root Hermes home is the default profile's home. It stays the
+            # default even when another profile is recorded as active on the
+            # host: an explicit HERMES_HOME naming the root wins over the record.
+            try:
+                if home_path.resolve() == _root().resolve():
+                    return "default"
+            except OSError:
+                pass
+            profile = home_path.name
     if profile in ("", "profiles", ".hermes", "hermes"):
         profile = _recorded_active_profile()
     profile = profile.strip()
@@ -124,22 +142,38 @@ def active_profile() -> str:
 
 
 def profile_home(profile: str) -> Path:
-    """The profile's own Hermes home. The default profile lives in the root."""
+    """The profile's own Hermes home. The default profile lives in the root.
+
+    A profile name is a single directory name, never a path: anything that is
+    not a plain name is refused here, so no caller (payload, environment or a
+    named-profile API) can steer the path outside the Hermes tree.
+    """
     name = (profile or "").strip()
     if name in ("", "default"):
         return _root()
+    if not PROFILE_NAME_RE.match(name):
+        raise ValidationError(f"invalid profile name: {name!r}")
     return profiles_root() / name
+
+
+def store_path(profile: str | None = None) -> Path:
+    """The store file one profile owns.
+
+    ``MONO_FLOW_DB`` overrides the active profile's file only; another
+    profile's store is always its own file under its Hermes home, so a
+    cross-profile card can land in the receiving profile's queue.
+    """
+    name = (profile or "").strip() or active_profile()
+    if name == active_profile():
+        override = os.environ.get("MONO_FLOW_DB")
+        if override:
+            return Path(override).expanduser()
+    return profile_home(name) / "mono-flow" / "flow.db"
 
 
 def db_path() -> Path:
     """The active profile's own store; one queue per profile by default."""
-    override = os.environ.get("MONO_FLOW_DB")
-    if override:
-        return Path(override).expanduser()
-    profile = active_profile()
-    if profile == "default":
-        return _root() / "mono-flow" / "flow.db"
-    return profiles_root() / profile / "mono-flow" / "flow.db"
+    return store_path(active_profile())
 
 
 #: The only environment a delivery child inherits from its launcher. Provider
@@ -235,11 +269,15 @@ def profiles_root() -> Path:
 
 
 def session_db_path(profile: str) -> Path:
-    """The profile's session ledger (Hermes ``state.db``)."""
+    """The profile's session ledger (Hermes ``state.db``).
+
+    Built through ``profile_home()`` so a named profile is validated the same
+    way as for the store: the ledger can never resolve outside the Hermes tree.
+    """
     name = (profile or "").strip()
     if name in ("", "default"):
         return _root() / "state.db"
-    return profiles_root() / name / "state.db"
+    return profile_home(name) / "state.db"
 
 
 def session_status(profile: str, session_id: str) -> tuple[str, str]:
@@ -409,7 +447,9 @@ CREATE TABLE IF NOT EXISTS cards (
     image_alt TEXT NOT NULL DEFAULT '',
     image_source TEXT NOT NULL DEFAULT '',
     session_verified INTEGER NOT NULL DEFAULT 0,
+    session_unbound INTEGER NOT NULL DEFAULT 0,
     consent_recovery INTEGER NOT NULL DEFAULT 0,
+    consent_recovery_via TEXT NOT NULL DEFAULT '',
     consent_cross_profile INTEGER NOT NULL DEFAULT 0,
     answered_profile TEXT NOT NULL DEFAULT ''
 );
@@ -466,14 +506,21 @@ _CARD_MIGRATIONS = (
     ("consent_recovery", "INTEGER NOT NULL DEFAULT 0"),
     ("consent_cross_profile", "INTEGER NOT NULL DEFAULT 0"),
     ("answered_profile", "TEXT NOT NULL DEFAULT ''"),
+    ("session_unbound", "INTEGER NOT NULL DEFAULT 0"),
+    ("consent_recovery_via", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(cards)")}
+    added: set[str] = set()
     for name, declaration in _CARD_MIGRATIONS:
         if name not in columns:
             conn.execute(f"ALTER TABLE cards ADD COLUMN {name} {declaration}")
+            added.add(name)
+    if "session_unbound" in added:
+        # Older rows have no session at all; they are unbound by definition.
+        conn.execute("UPDATE cards SET session_unbound=1 WHERE COALESCE(session_id, '')=''")
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -689,9 +736,16 @@ def validate_card(payload: dict[str, Any]) -> dict[str, Any]:
     )
     profile, agent, session_id, source = _context_default()
     origin_session = session_id
-    profile = _clean(payload.get("profile"), 40) or profile
+    requested_profile = _clean(payload.get("profile"), 40)
+    if requested_profile and not PROFILE_NAME_RE.match(requested_profile):
+        raise ValidationError(
+            "profile must be a plain profile name (letters, digits, '.', '_' or '-', "
+            f"no path): '{requested_profile}'"
+        )
+    profile = requested_profile or profile
     agent = _clean(payload.get("agent"), 80) or agent
-    session_id = _clean(payload.get("session_id") or payload.get("session"), 120) or session_id
+    payload_session = _clean(payload.get("session_id") or payload.get("session"), 120)
+    session_id = payload_session or session_id
     source = _clean(payload.get("source"), 40) or source
     priority = payload.get("priority", 0)
     try:
@@ -709,8 +763,9 @@ def validate_card(payload: dict[str, Any]) -> dict[str, Any]:
         "agent": agent,
         "session_id": session_id,
         "origin_session_id": origin_session,
+        "session_supplied": bool(payload_session),
         "source": source,
-        "consent_cross_profile": bool(payload.get("consent_cross_profile")),
+        "consent_cross_profile": payload.get("consent_cross_profile") is True,
         "topic": _clean(payload.get("topic"), MAX_TOPIC),
         "question": question,
         "context": context,
@@ -733,38 +788,58 @@ def create_card(payload: dict[str, Any], conn: sqlite3.Connection | None = None)
     different ``session_id`` in the payload is refused, because an answer must
     reach the session that asked. A non-empty ``session_id`` must exist in the
     profile's ledger; a truncated or unknown id would leave a card whose answer
-    can never be delivered, so it is refused here instead.
+    can never be delivered, so it is refused here instead. A card without a
+    verified session is marked unbound and its answer stays in the flow.
 
-    The card lands in the active profile's queue. Posting for another profile
-    is refused unless the caller passes ``consent_cross_profile: true``, and the
-    answer then needs the same explicit consent again before it is delivered.
+    The card belongs to the active profile and is written into its own store.
+    Posting for another profile is refused unless the caller passes
+    ``consent_cross_profile: true`` and the card's own ``session_id``, verified
+    in that profile's ledger; the card is then written into the receiving
+    profile's own store, so it lands in that profile's queue and its worker
+    delivers the answer to that profile's session.
     """
     data = validate_card(payload)
-    profile = active_profile()
+    origin_profile = active_profile()
+    target_profile = data["profile"]
+    cross = target_profile != origin_profile
     consent_cross = bool(data.get("consent_cross_profile"))
-    if data["profile"] != profile and not consent_cross:
+    if cross and not consent_cross:
         raise ValidationError(
-            f"card profile '{data['profile']}' is not the active profile '{profile}': "
+            f"card profile '{target_profile}' is not the active profile '{origin_profile}': "
             "a card for another profile needs explicit consent "
             "(consent_cross_profile: true)"
         )
-    if data["profile"] != profile and not data["session_id"]:
+    if cross and not data.get("session_supplied"):
         raise ValidationError(
-            "a card for another profile needs a session verified in that profile, "
-            "so the answer has somewhere to go"
+            "a card for another profile needs its own session_id, verified in that "
+            "profile's ledger, so the answer has somewhere to go; the posting session "
+            "is never used for another profile"
         )
-    if data["origin_session_id"] and data["session_id"] != data["origin_session_id"]:
+    if cross and data.get("image_path"):
+        raise ValidationError(
+            "a card for another profile cannot carry a picture: the media directory "
+            "belongs to one profile; post the picture from the receiving profile"
+        )
+    if not cross and data["origin_session_id"] and data["session_id"] != data["origin_session_id"]:
         raise ValidationError(
             "the card must bind to the session that posts it ($HERMES_SESSION_ID): "
             f"'{data['session_id']}' is not the posting session "
             f"'{data['origin_session_id']}'"
         )
-    state, why = session_status(data["profile"], data["session_id"])
+    state, why = session_status(target_profile, data["session_id"])
     if state == "invalid":
         raise ValidationError(why)
     session_verified = 1 if state == "verified" else 0
+    # A card without a verified session is marked unbound, so nothing assumes
+    # its answer will reach a session; the answer stays in the flow.
+    session_unbound = 0 if session_verified else 1
+    if conn is not None and cross:
+        raise ValidationError(
+            "a cross-profile card is written into the receiving profile's own store; "
+            "no shared connection"
+        )
     own = conn is None
-    conn = conn or connect()
+    conn = conn or connect(store_path(target_profile))
     try:
         card_id = "c" + uuid.uuid4().hex[:12]
         ts = now()
@@ -782,8 +857,8 @@ def create_card(payload: dict[str, Any], conn: sqlite3.Connection | None = None)
                     question, context, options_json, recommended, recommendation_reason,
                     single_reason, priority, status, delivery_state, dedupe_key,
                     image_path, image_alt, image_source,
-                    session_verified, consent_cross_profile
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    session_verified, session_unbound, consent_cross_profile
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     card_id,
                     ts,
@@ -807,10 +882,16 @@ def create_card(payload: dict[str, Any], conn: sqlite3.Connection | None = None)
                     data["image_alt"],
                     data["image_source"],
                     session_verified,
+                    session_unbound,
                     1 if consent_cross else 0,
                 ),
             )
-            _event(conn, card_id, "created", f"@{data['agent']} via {data['source']}")
+            detail = f"@{data['agent']} via {data['source']}"
+            if cross:
+                detail += f" for profile {target_profile}"
+            if session_unbound:
+                detail += " (unbound)"
+            _event(conn, card_id, "created", detail)
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -937,6 +1018,7 @@ def row_to_card(row: sqlite3.Row) -> dict[str, Any]:
     card["answered_shown"] = iso(card.get("answered_at"))
     card["delivered_shown"] = iso(card.get("delivered_at"))
     card["session_short"] = (card.get("session_id") or "")[-6:]
+    card["unbound"] = bool(card.get("session_unbound")) or not card.get("session_id")
     card["closed"] = bool(card.get("closed_at"))
     card["closed_shown"] = iso(card.get("closed_at"))
     card["image_src"] = _image_src(card.get("image_path") or "")
@@ -1171,10 +1253,14 @@ def list_cards(
     conn: sqlite3.Connection | None = None,
     profile: str | None = None,
 ) -> list[dict[str, Any]]:
-    """List cards of the active profile (or an explicitly named profile)."""
+    """List cards of the active profile (or an explicitly named profile).
+
+    A named profile reads that profile's own store, so the call matches the
+    queue a worker in that profile claims from.
+    """
     want = (profile or "").strip() or active_profile()
     own = conn is None
-    conn = conn or connect()
+    conn = conn or connect(store_path(want))
     try:
         limit = max(1, min(500, int(limit)))
         if status == "open":
@@ -1295,7 +1381,7 @@ def answer_card(
     card_id: str,
     choice: str = "",
     text: str = "",
-    via: str = "desktop",
+    via: str = "",
     allow_recovery: bool = False,
     allow_cross_profile: bool = False,
     conn: sqlite3.Connection | None = None,
@@ -1303,10 +1389,13 @@ def answer_card(
     """Answer one card; delivery needs the same profile and explicit consent.
 
     The answer is delivered back to the card's own session in the card's own
-    profile. Answering a card of another profile is refused unless the caller
-    passes ``allow_cross_profile``. A recovery run — a new, billable Hermes turn
-    when the session has ended — starts only when the answer carried
-    ``allow_recovery``.
+    profile. A card created for another profile lives in that profile's store
+    and is answered there like any other card; a card of another profile found
+    in this store is refused unless the caller passes ``allow_cross_profile``.
+    A recovery run — a new, billable Hermes turn when the session has ended —
+    starts only when the answer carried ``allow_recovery``, which is the user's
+    decision and is accepted only from a user surface (``desktop`` or
+    ``mobile``).
     """
     own = conn is None
     conn = conn or connect()
@@ -1315,6 +1404,13 @@ def answer_card(
         text = _clean(text, MAX_ANSWER)
         if not choice and not text:
             raise ValidationError("answer needs a choice or free text")
+        via_clean = _clean(via, 40)
+        if allow_recovery and via_clean not in RECOVERY_CONSENT_SURFACES:
+            raise ValidationError(
+                "recovery consent is the user's decision, separate from the answer: it can "
+                f"only come from a user surface ({' or '.join(RECOVERY_CONSENT_SURFACES)}), "
+                f"not from an answer via '{via_clean}'"
+            )
         answerer = active_profile()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1342,16 +1438,18 @@ def answer_card(
             ts = now()
             conn.execute(
                 """UPDATE cards SET status='answered', answer=?, answer_choice=?, answered_at=?,
-                   answered_via=?, answered_profile=?, consent_recovery=?, consent_cross_profile=?,
+                   answered_via=?, answered_profile=?, consent_recovery=?, consent_recovery_via=?,
+                   consent_cross_profile=?,
                    delivery_state=?, delivery_attempts=0, delivery_error='',
                    next_attempt_at=?, updated_at=?, dedupe_key=NULL WHERE id=?""",
                 (
                     answer,
                     choice,
                     ts,
-                    _clean(via, 40),
+                    via_clean,
                     answerer,
                     1 if allow_recovery else 0,
+                    via_clean if allow_recovery else "",
                     1 if (cross and allow_cross_profile) else 0,
                     delivery,
                     ts if delivery == "pending" else None,
@@ -1730,11 +1828,11 @@ def claim_deliveries(
 
     The claim is scoped to the active profile: a worker never reaches a card
     that belongs to another profile unless the caller names that profile
-    explicitly.
+    explicitly, and a named profile reads that profile's own store.
     """
     want = (profile or "").strip() or active_profile()
     own = conn is None
-    conn = conn or connect()
+    conn = conn or connect(store_path(want))
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1972,9 +2070,7 @@ def is_rejection_reply(text: str) -> bool:
 
 
 def _state_db(profile: str) -> Path:
-    override = os.environ.get("MONO_FLOW_PROFILES_ROOT")
-    root = Path(override) if override else Path.home() / ".hermes" / "profiles"
-    return root / profile / "state.db"
+    return session_db_path(profile)
 
 
 def mark_admission(
@@ -2367,6 +2463,28 @@ def reap_stale_deliveries(
             ).fetchall()
             ids = [row["id"] for row in rows]
             for card_id in ids:
+                operator_row = conn.execute(
+                    "SELECT consent_recovery_via FROM cards WHERE id = ?", (card_id,)
+                ).fetchone()
+                if operator_row is not None and (operator_row["consent_recovery_via"] or "") == "operator":
+                    # Operator consent covers that one run only. A crashed or
+                    # interrupted manual recovery is put back as undeliverable
+                    # with the consent reverted, so nothing auto-spends a new
+                    # turn without a fresh user decision.
+                    conn.execute(
+                        """UPDATE cards SET delivery_state='undeliverable',
+                           consent_recovery=0, consent_recovery_via='', next_attempt_at=NULL,
+                           delivery_error='the interrupted operator recovery lost its claim; consent reverted and a new run needs fresh consent',
+                           updated_at=? WHERE id=?""",
+                        (ts, card_id),
+                    )
+                    _event(
+                        conn,
+                        card_id,
+                        "delivery_reaped",
+                        f"operator recovery stale after {max_age}s; consent reverted",
+                    )
+                    continue
                 conn.execute(
                     """UPDATE cards SET delivery_state='pending', next_attempt_at=?,
                        delivery_error='the delivery was interrupted before it was acknowledged',

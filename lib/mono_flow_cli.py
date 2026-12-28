@@ -117,6 +117,15 @@ def cmd_post(args: argparse.Namespace) -> int:
         "dedupe_key": args.dedupe_key or "",
         "consent_cross_profile": bool(getattr(args, "consent_cross_profile", False)),
     }
+    target_profile = (args.profile or "").strip() or core.active_profile()
+    if args.image and target_profile != core.active_profile():
+        print(
+            "refusing: a card for another profile cannot carry a picture; the picture "
+            "belongs to this profile's media directory. Post the card in the receiving "
+            "profile with --image, or post it without a picture.",
+            file=sys.stderr,
+        )
+        return 2
     # The picture is validated and copied before the card exists, so a refused
     # image never leaves a card behind; a card that turns out to be a duplicate
     # keeps its own image and the new copy is removed again.
@@ -267,12 +276,14 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
 
 def cmd_answer(args: argparse.Namespace) -> int:
+    # A CLI answer is always an agent answer: the surface the answer came
+    # through is decided here, never by a flag, so the CLI can never claim to
+    # be the user's Desktop panel or phone.
     card = core.answer_card(
         args.card_id,
         choice=args.choice or "",
         text=args.text or "",
-        via=args.via,
-        allow_recovery=bool(getattr(args, "allow_recovery", False)),
+        via="cli",
         allow_cross_profile=bool(getattr(args, "allow_cross_profile", False)),
     )
     _print_card(card, args.json)
@@ -371,7 +382,8 @@ def build_parser() -> argparse.ArgumentParser:
     post.add_argument(
         "--consent-cross-profile",
         action="store_true",
-        help="explicit consent to post a card for another profile (it lands in the active profile's queue)",
+        help="explicit consent to post a card for another profile; the card needs its "
+        "own --session verified there and lands in that profile's own queue",
     )
     post.add_argument(
         "--image",
@@ -454,12 +466,6 @@ def build_parser() -> argparse.ArgumentParser:
     answer.add_argument("card_id")
     answer.add_argument("--choice", default="")
     answer.add_argument("--text", default="")
-    answer.add_argument("--via", default="cli")
-    answer.add_argument(
-        "--allow-recovery",
-        action="store_true",
-        help="consent to a new recovery run (a billable Hermes turn) if the session has ended",
-    )
     answer.add_argument(
         "--allow-cross-profile",
         action="store_true",

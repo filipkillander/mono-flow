@@ -1014,6 +1014,29 @@ class DefaultProfileFallbackTests(unittest.TestCase):
                     else:
                         os.environ[key] = value
 
+    def test_the_root_home_is_default_even_with_another_saved_active_profile(self):
+        keys = ("HERMES_SESSION_PROFILE", "HERMES_PROFILE", "HERMES_HOME", "MONO_FLOW_ROOT")
+        saved = {key: os.environ.get(key) for key in keys}
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                for key in keys:
+                    os.environ.pop(key, None)
+                os.environ["MONO_FLOW_ROOT"] = tmp
+                (Path(tmp) / "active_profile").write_text("agent\n", encoding="utf-8")
+                os.environ["HERMES_HOME"] = tmp
+                self.assertEqual(core.active_profile(), "default")
+                self.assertEqual(core.profile_home("default"), Path(tmp))
+                self.assertEqual(core.db_path(), Path(tmp) / "mono-flow" / "flow.db")
+                # The session ledger of the default profile is the root state.db.
+                self.assertEqual(core._state_db("default"), Path(tmp) / "state.db")
+                self.assertEqual(core._state_db("agent"), Path(tmp) / "profiles" / "agent" / "state.db")
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
 
 class ProfileScopedStoreTests(unittest.TestCase):
     """The queue and the store belong to the active profile."""
@@ -1068,8 +1091,7 @@ class ProfileScopedStoreTests(unittest.TestCase):
         os.environ["HERMES_SESSION_PROFILE"] = "default"
         self.assertEqual(core.db_path(), self.root / "mono-flow" / "flow.db")
 
-    def test_a_card_for_another_profile_needs_consent_too(self):
-        os.environ["HERMES_SESSION_ID"] = "session-o"
+    def test_a_card_for_another_profile_lands_in_the_receiving_queue(self):
         with self.assertRaises(core.ValidationError) as caught:
             core.create_card(self.payload(profile="other", session_id="session-o"))
         self.assertIn("consent", str(caught.exception))
@@ -1079,13 +1101,49 @@ class ProfileScopedStoreTests(unittest.TestCase):
         self.assertTrue(created)
         self.assertEqual(card["profile"], "other")
         self.assertEqual(card["consent_cross_profile"], 1)
+        self.assertEqual(card["session_verified"], 1)
+        # The card is not in the posting profile's store...
+        self.assertEqual(core.list_cards("open"), [])
+        # ...it is in the receiving profile's own store, ready for its worker,
+        # and naming that profile reads that store without a connection.
+        self.assertEqual(
+            [item["id"] for item in core.list_cards("open", profile="other")], [card["id"]]
+        )
 
-    def test_answering_a_card_of_another_profile_needs_consent(self):
-        os.environ["HERMES_SESSION_ID"] = "session-o"
+    def test_cross_profile_delivery_through_the_explicit_profile_api(self):
         card, _ = core.create_card(
             self.payload(profile="other", session_id="session-o", consent_cross_profile=True)
         )
+        os.environ["HERMES_SESSION_PROFILE"] = "other"
+        os.environ["HERMES_SESSION_ID"] = "session-o"
+        core.answer_card(card["id"], choice="Yes")
+        os.environ["HERMES_SESSION_PROFILE"] = "agent"
         os.environ["HERMES_SESSION_ID"] = "session-a"
+        self.assertEqual(core.claim_deliveries(), [])
+        self.assertEqual(
+            [item["id"] for item in core.claim_deliveries(profile="other")], [card["id"]]
+        )
+
+    def test_a_cross_profile_card_is_answered_and_claimed_by_the_receiving_profile(self):
+        card, _ = core.create_card(
+            self.payload(profile="other", session_id="session-o", consent_cross_profile=True)
+        )
+        self.assertEqual(core.claim_deliveries(), [])
+        os.environ["HERMES_SESSION_PROFILE"] = "other"
+        os.environ["HERMES_SESSION_ID"] = "session-o"
+        answered = core.answer_card(card["id"], choice="Yes")
+        self.assertEqual(answered["status"], "answered")
+        self.assertEqual(answered["delivery_state"], "pending")
+        self.assertEqual(answered["answered_profile"], "other")
+        self.assertEqual([item["id"] for item in core.claim_deliveries()], [card["id"]])
+
+    def test_answering_a_card_of_another_profile_still_needs_consent(self):
+        card, _ = core.create_card(
+            self.payload(profile="other", session_id="session-o", consent_cross_profile=True)
+        )
+        # Another profile reading that store still cannot answer the card
+        # without explicit cross-profile consent.
+        os.environ["MONO_FLOW_DB"] = str(core.store_path("other"))
         with self.assertRaises(core.ValidationError) as caught:
             core.answer_card(card["id"], choice="Yes")
         self.assertIn("allow_cross_profile", str(caught.exception))
@@ -1094,27 +1152,95 @@ class ProfileScopedStoreTests(unittest.TestCase):
         self.assertEqual(answered["consent_cross_profile"], 1)
         self.assertEqual(answered["answered_profile"], "agent")
 
-    def test_the_worker_only_claims_its_own_profile(self):
-        # A card of another profile sits in the same store when it was posted
-        # with explicit consent and answered from here.
-        os.environ["HERMES_SESSION_ID"] = "session-o"
-        other, _ = core.create_card(
-            self.payload(profile="other", session_id="session-o", consent_cross_profile=True)
-        )
-        core.answer_card(other["id"], choice="Yes", allow_cross_profile=True)
-        self.assertEqual(core.claim_deliveries(), [])
-        self.assertEqual(core.list_cards("answered"), [])
-        self.assertEqual(
-            [item["id"] for item in core.claim_deliveries(profile="other")], [other["id"]]
-        )
-
     def test_recovery_consent_is_recorded_and_defaults_to_zero(self):
         card, _ = core.create_card(self.payload())
         plain = core.answer_card(card["id"], choice="Yes")
         self.assertEqual(plain["consent_recovery"], 0)
+        self.assertEqual(plain["consent_recovery_via"], "")
         second, _ = core.create_card(self.payload(question="Allow a recovery run?"))
-        consented = core.answer_card(second["id"], choice="Yes", allow_recovery=True)
+        consented = core.answer_card(
+            second["id"], choice="Yes", via="desktop", allow_recovery=True
+        )
         self.assertEqual(consented["consent_recovery"], 1)
+        self.assertEqual(consented["consent_recovery_via"], "desktop")
+
+    def test_recovery_consent_cannot_come_from_an_agent_answer(self):
+        card, _ = core.create_card(self.payload())
+        with self.assertRaises(core.ValidationError) as caught:
+            core.answer_card(card["id"], choice="Yes", allow_recovery=True, via="cli")
+        self.assertIn("recovery consent", str(caught.exception))
+        # The card is still open: nothing was answered.
+        self.assertEqual(core.get_card(card["id"])["status"], "open")
+
+    def test_a_card_without_a_session_is_marked_unbound(self):
+        os.environ["HERMES_SESSION_ID"] = ""
+        card, _ = core.create_card(self.payload())
+        self.assertTrue(card["unbound"])
+        self.assertEqual(card["session_verified"], 0)
+        self.assertEqual(card["session_id"], "")
+        # The receiving side sees the same flag.
+        self.assertTrue(core.get_card(card["id"])["unbound"])
+
+    def test_an_unbound_flag_also_covers_a_cleared_session(self):
+        card, _ = core.create_card(self.payload(session_id="session-a"))
+        conn = core.connect()
+        try:
+            conn.execute(
+                "UPDATE cards SET status='answered', session_id='', session_unbound=0, "
+                "delivery_state='none' WHERE id=?",
+                (card["id"],),
+            )
+        finally:
+            conn.close()
+        self.assertTrue(core.get_card(card["id"])["unbound"])
+
+    def test_a_profile_name_is_never_a_path(self):
+        for bad in ("../profiles/other", "other/../x", "/tmp/x", "..", "a b", "."):
+            with self.assertRaises(core.ValidationError, msg=bad) as caught:
+                core.create_card(
+                    self.payload(
+                        profile=bad, session_id="session-o", consent_cross_profile=True
+                    )
+                )
+            self.assertIn("plain profile name", str(caught.exception))
+
+    def test_named_profile_apis_never_join_a_path(self):
+        escape_name = f"../../mf-escape-{os.getpid()}"
+        escaped = (self.root / "profiles" / escape_name).resolve()
+        self.assertFalse(escaped.exists())
+        with self.assertRaises(core.ValidationError):
+            core.list_cards("open", profile=escape_name)
+        with self.assertRaises(core.ValidationError):
+            core.claim_deliveries(profile=escape_name)
+        with self.assertRaises(core.ValidationError):
+            core.session_db_path("../../x")
+        self.assertFalse(escaped.exists())
+
+    def test_cross_profile_consent_must_be_boolean_true(self):
+        with self.assertRaises(core.ValidationError) as caught:
+            core.create_card(
+                self.payload(
+                    profile="other", session_id="session-o", consent_cross_profile="false"
+                )
+            )
+        self.assertIn("consent", str(caught.exception))
+
+    def test_a_cross_profile_card_cannot_carry_a_picture(self):
+        with self.assertRaises(core.ValidationError) as caught:
+            core.create_card(
+                self.payload(
+                    profile="other",
+                    session_id="session-o",
+                    consent_cross_profile=True,
+                    image_path="pic.png",
+                )
+            )
+        self.assertIn("picture", str(caught.exception))
+
+    def test_a_cross_profile_card_without_its_own_session_names_the_reason(self):
+        with self.assertRaises(core.ValidationError) as caught:
+            core.create_card(self.payload(profile="other", consent_cross_profile=True))
+        self.assertIn("own session_id", str(caught.exception))
 
 
 class ChildEnvTests(unittest.TestCase):
@@ -1205,18 +1331,24 @@ class LegacyStoreMigrationTests(unittest.TestCase):
                 "context": "A legacy shared store holds rows of two profiles in this test.",
             }
         )
-        core.create_card(
-            {
-                "question": "Is the other profile's card imported?",
-                "options": ["Yes", "No"],
-                "recommended": "Yes",
-                "recommendation_reason": "It belongs to another profile.",
-                "context": "A legacy shared store holds rows of two profiles in this test.",
-                "profile": "other",
-                "session_id": "session-o",
-                "consent_cross_profile": True,
-            }
+        legacy = sqlite3.connect(self.legacy)
+        legacy.row_factory = sqlite3.Row
+        row = dict(legacy.execute("SELECT * FROM cards WHERE id=?", (self.agent_card["id"],)).fetchone())
+        row.update(
+            id="cother0000001",
+            profile="other",
+            session_id="session-o",
+            dedupe_key="legacy-other",
+            consent_cross_profile=1,
+            session_unbound=0,
         )
+        cols = list(row)
+        legacy.execute(
+            f"INSERT INTO cards({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+            [row[name] for name in cols],
+        )
+        legacy.commit()
+        legacy.close()
         os.environ.pop("MONO_FLOW_DB", None)
 
     def tearDown(self):
@@ -1242,6 +1374,247 @@ class LegacyStoreMigrationTests(unittest.TestCase):
         self.assertTrue(
             (self.root / "profiles" / "agent" / "mono-flow" / "flow.db").is_file()
         )
+
+
+class RecoverCardConsentTests(unittest.TestCase):
+    """recover-card.py spends nothing without explicit operator consent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._saved = {
+            key: os.environ.get(key)
+            for key in (
+                "MONO_FLOW_ROOT",
+                "MONO_FLOW_DB",
+                "MONO_FLOW_PROFILES_ROOT",
+                "HERMES_SESSION_PROFILE",
+                "HERMES_SESSION_ID",
+                "HERMES_SESSION_SOURCE",
+            )
+        }
+        os.environ.pop("MONO_FLOW_DB", None)
+        os.environ.pop("MONO_FLOW_PROFILES_ROOT", None)
+        os.environ["MONO_FLOW_ROOT"] = str(self.root)
+        os.environ["HERMES_SESSION_PROFILE"] = "agent"
+        os.environ["HERMES_SESSION_ID"] = "session-a"
+        os.environ["HERMES_SESSION_SOURCE"] = "desktop"
+        write_session_ledger(self.root, "agent", ["session-a"])
+        card, _ = core.create_card(
+            {
+                "question": "Should the recovery run proceed?",
+                "options": ["Yes", "No"],
+                "recommended": "Yes",
+                "recommendation_reason": "The answer arrived after the session ended.",
+                "context": "The session ended before the answer could be delivered, so a recovery is needed.",
+            }
+        )
+        self.card_id = card["id"]
+        core.answer_card(self.card_id, choice="Yes", via="desktop")
+        # The operator tool is for a card that already failed delivery; a card
+        # still in the queue is the worker's and is refused.
+        conn = core.connect()
+        try:
+            conn.execute(
+                "UPDATE cards SET delivery_state='undeliverable', updated_at=? WHERE id=?",
+                (core.now(), self.card_id),
+            )
+        finally:
+            conn.close()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _run(self, argv, mode="ok"):
+        import contextlib
+        import importlib.util
+        import io
+        from unittest import mock as _mock
+
+        script = ROOT / "scripts" / "recover-card.py"
+        spec = importlib.util.spec_from_file_location("recover_card", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        calls = {"recover": 0}
+
+        class FakeDeliver:
+            @staticmethod
+            def _recover(profile, session_id, prompt):
+                calls["recover"] += 1
+                if mode == "fail":
+                    return 1, "RECOVERY_FAILED"
+                return 0, "RECOVERY_OK c1234567890ab"
+
+            @staticmethod
+            def _notify(text, profile=""):
+                return None
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with _mock.patch.object(sys, "argv", [str(script)] + argv), \
+             _mock.patch.object(module, "_load_deliver_ws", lambda: FakeDeliver), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = module.main()
+        return rc, err.getvalue(), calls
+
+    def test_refuses_without_explicit_consent(self):
+        rc, err, calls = self._run(["--card", self.card_id])
+        self.assertEqual(rc, 2)
+        self.assertIn("consent", err)
+        self.assertEqual(calls["recover"], 0)
+        card = core.get_card(self.card_id)
+        self.assertEqual(card["consent_recovery"], 0)
+
+    def test_refuses_a_card_still_owned_by_the_delivery_queue(self):
+        live, _ = core.create_card(
+            {
+                "question": "Should the queued recovery run proceed?",
+                "options": ["Yes", "No"],
+                "recommended": "Yes",
+                "recommendation_reason": "The answer is waiting for its delivery attempt.",
+                "context": "The session ended before the answer could be delivered, so a recovery is needed.",
+            }
+        )
+        core.answer_card(live["id"], choice="Yes", via="desktop")
+        rc, err, calls = self._run(["--card", live["id"], "--consent-recovery"])
+        self.assertEqual(rc, 2)
+        self.assertIn("queue owns", err)
+        self.assertEqual(calls["recover"], 0)
+        self.assertEqual(core.get_card(live["id"])["consent_recovery"], 0)
+
+    def test_refuses_a_closed_card(self):
+        conn = core.connect()
+        try:
+            conn.execute(
+                "UPDATE cards SET closed_at=?, close_reason='closed by hand' WHERE id=?",
+                (core.now(), self.card_id),
+            )
+        finally:
+            conn.close()
+        rc, err, calls = self._run(["--card", self.card_id, "--consent-recovery"])
+        self.assertEqual(rc, 2)
+        self.assertIn("closed", err)
+        self.assertEqual(calls["recover"], 0)
+
+    def test_refuses_an_unbound_card(self):
+        os.environ["HERMES_SESSION_ID"] = ""
+        unbound, _ = core.create_card(
+            {
+                "question": "Is this unbound question recoverable?",
+                "options": ["Yes", "No"],
+                "recommended": "Yes",
+                "recommendation_reason": "It has no session.",
+                "context": "An unbound card has no session to deliver an answer into.",
+            }
+        )
+        core.answer_card(unbound["id"], choice="Yes", via="desktop")
+        rc, err, calls = self._run(["--card", unbound["id"], "--consent-recovery"])
+        self.assertEqual(rc, 2)
+        self.assertIn("unbound", err)
+        self.assertEqual(calls["recover"], 0)
+
+    def test_failure_restores_state_and_reverts_consent(self):
+        rc, err, calls = self._run(
+            ["--card", self.card_id, "--consent-recovery"], mode="fail"
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls["recover"], 1)
+        card = core.get_card(self.card_id)
+        self.assertEqual(card["delivery_state"], "undeliverable")
+        self.assertEqual(card["consent_recovery"], 0)
+        self.assertEqual(card["consent_recovery_via"], "")
+        conn = core.connect()
+        try:
+            kinds = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT kind FROM card_events WHERE card_id = ? ORDER BY id",
+                    (self.card_id,),
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        self.assertIn("recovery_failed", kinds)
+        self.assertNotIn("delivery_recovered", kinds)
+
+    def test_no_update_keeps_the_card_open_with_its_own_event(self):
+        rc, err, calls = self._run(
+            ["--card", self.card_id, "--consent-recovery", "--no-update"]
+        )
+        self.assertEqual(rc, 0, err)
+        card = core.get_card(self.card_id)
+        self.assertEqual(card["delivery_state"], "undeliverable")
+        self.assertEqual(card["consent_recovery"], 0)
+        conn = core.connect()
+        try:
+            kinds = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT kind FROM card_events WHERE card_id = ? ORDER BY id",
+                    (self.card_id,),
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        self.assertIn("recovery_no_update", kinds)
+        self.assertNotIn("recovery_failed", kinds)
+
+    def test_a_reaped_operator_claim_reverts_consent(self):
+        conn = core.connect()
+        try:
+            conn.execute(
+                "UPDATE cards SET delivery_state='delivering', consent_recovery=1, "
+                "consent_recovery_via='operator', last_delivery_at=? WHERE id=?",
+                (core.now() - 3600, self.card_id),
+            )
+        finally:
+            conn.close()
+        reaped = core.reap_stale_deliveries()
+        self.assertEqual(reaped, [self.card_id])
+        card = core.get_card(self.card_id)
+        self.assertEqual(card["delivery_state"], "undeliverable")
+        self.assertEqual(card["consent_recovery"], 0)
+        self.assertEqual(card["consent_recovery_via"], "")
+
+    def test_an_old_schema_store_is_migrated_before_consent_is_written(self):
+        conn = sqlite3.connect(core.db_path())
+        try:
+            conn.execute("ALTER TABLE cards DROP COLUMN session_unbound")
+            conn.execute("ALTER TABLE cards DROP COLUMN consent_recovery_via")
+            conn.execute("UPDATE meta SET value='5' WHERE key='schema_version'")
+            conn.commit()
+        finally:
+            conn.close()
+        rc, err, calls = self._run(["--card", self.card_id, "--consent-recovery"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls["recover"], 1)
+        self.assertEqual(core.get_card(self.card_id)["delivery_state"], "delivered")
+
+    def test_consent_is_recorded_when_the_operator_confirms(self):
+        rc, err, calls = self._run(["--card", self.card_id, "--consent-recovery"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls["recover"], 1)
+        card = core.get_card(self.card_id)
+        self.assertEqual(card["consent_recovery"], 1)
+        self.assertEqual(card["consent_recovery_via"], "operator")
+
+        conn = core.connect()
+        try:
+            kinds = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT kind FROM card_events WHERE card_id = ? ORDER BY id",
+                    (self.card_id,),
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        self.assertIn("recovery_consent", kinds)
 
 
 if __name__ == "__main__":

@@ -238,7 +238,7 @@ class DeliveryConsentTests(unittest.TestCase):
                 "context": "The publishing question's background: the file is reviewed and only waiting for the go-ahead.",
             }
         )[0]
-        return core.answer_card(card["id"], choice="Yes", allow_recovery=allow_recovery)
+        return core.answer_card(card["id"], choice="Yes", via="desktop", allow_recovery=allow_recovery)
 
     def test_an_unconsented_recovery_ends_undeliverable(self):
         card = self._answered_card(allow_recovery=False)

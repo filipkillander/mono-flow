@@ -8,6 +8,7 @@ import importlib.util
 import io
 import os
 import sys
+import tempfile
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -475,6 +476,66 @@ class NotifyChildEnvTest(unittest.TestCase):
             os.environ.pop("MONO_FLOW_NOTIFY_CHANNEL", None)
             deliver_ws._notify("mono-flow: test", "default")
         run.assert_not_called()
+
+
+class DefaultProfileHomeTest(unittest.TestCase):
+    """The default profile's home is the Hermes root, not profiles/default."""
+
+    def test_profile_home_uses_the_core_resolver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "MONO_FLOW_ROOT": tmp,
+                "HERMES_HOME": "",
+                "HERMES_SESSION_PROFILE": "",
+                "HERMES_PROFILE": "",
+            }
+            saved = {key: os.environ.get(key) for key in env}
+            try:
+                for key, value in env.items():
+                    if value:
+                        os.environ[key] = value
+                    else:
+                        os.environ.pop(key, None)
+                self.assertEqual(deliver_ws.profile_home("default"), Path(tmp))
+                self.assertEqual(
+                    deliver_ws.profile_home("agent"), Path(tmp) / "profiles" / "agent"
+                )
+                self.assertEqual(
+                    deliver_ws.profile_home("default"), deliver_ws.core.profile_home("default")
+                )
+                self.assertEqual(
+                    deliver_ws.profile_home("agent"), deliver_ws.core.profile_home("agent")
+                )
+                env_default = deliver_ws.core.child_env("default")
+                self.assertEqual(env_default["HERMES_HOME"], str(Path(tmp)))
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+    def test_session_source_reads_the_default_profile_root_ledger(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT)")
+            conn.execute("INSERT INTO sessions(id, source) VALUES('s1', 'desktop')")
+            conn.commit()
+            conn.close()
+            saved = {key: os.environ.get(key) for key in ("MONO_FLOW_ROOT", "HERMES_HOME")}
+            try:
+                os.environ["MONO_FLOW_ROOT"] = tmp
+                os.environ.pop("HERMES_HOME", None)
+                self.assertEqual(deliver_ws.session_source("default", "s1"), "desktop")
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
 
 
 if __name__ == "__main__":

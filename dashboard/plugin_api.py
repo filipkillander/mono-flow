@@ -101,9 +101,9 @@ def post_answer(card_id: str, payload: dict) -> dict[str, object]:
             card_id,
             choice=str(payload.get("choice") or ""),
             text=str(payload.get("text") or ""),
-            via=str(payload.get("via") or "desktop"),
-            allow_recovery=bool(payload.get("allow_recovery")),
-            allow_cross_profile=bool(payload.get("allow_cross_profile")),
+            via="desktop",
+            allow_recovery=payload.get("allow_recovery") is True,
+            allow_cross_profile=payload.get("allow_cross_profile") is True,
         )
     except core.ValidationError as exc:
         raise HTTPException(400, str(exc)) from None

@@ -232,6 +232,22 @@ class MobileServerTest(unittest.TestCase):
         self.assertEqual(card["answer"], "Mobile answer")
         self.assertEqual(card["answered_via"], "mobile")
 
+    def test_mobile_string_false_is_not_recovery_consent(self):
+        body = json.dumps(
+            {"id": self.card["id"], "choice": "Yes", "allow_recovery": "false"}
+        ).encode()
+        response, data = self.request(
+            "POST",
+            "/api/answer",
+            body=body,
+            cookie=f"mono_flow_mobile={self.token}",
+        )
+        self.assertEqual(response.status, 200)
+        card = json.loads(data)["card"]
+        self.assertEqual(card["consent_recovery"], 0)
+        self.assertEqual(card["consent_recovery_via"], "")
+        self.assertEqual(card["answered_via"], "mobile")
+
     def _login_set_cookie(self, headers: dict[str, str]) -> str:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         request_headers = {"Content-Type": "application/json", **headers}

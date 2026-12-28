@@ -142,7 +142,8 @@ def main() -> int:
             # The original row has no session. create_card inherits the caller's
             # session, so clear it before an answer can become a delivery.
             conn.execute(
-                "UPDATE cards SET session_id='', delivery_state='none' WHERE id=?",
+                "UPDATE cards SET session_id='', session_unbound=1, delivery_state='none' "
+                "WHERE id=?",
                 (card["id"],),
             )
             if row.get("parked"):
