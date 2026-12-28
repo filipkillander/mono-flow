@@ -241,6 +241,10 @@
   }
   .submit:active { transform: scale(.99); }
   .submit[disabled] { opacity: .55; }
+  label.recovery {
+    display: flex; gap: 8px; align-items: flex-start; margin-top: 8px;
+    color: var(--muted); font-size: 12px; line-height: 1.4;
+  }
   .err { color: var(--danger); font-size: 12.5px; margin-top: 8px; min-height: 1em; }
   .answered { opacity: .82; }
   .answer {
@@ -550,6 +554,7 @@
       ${reason ? `<div class="reason"><b>Why:</b><div class="rich">${blocksHtml(reason)}</div></div>` : ''}
       ${optionsHtml ? `<div class="options">${optionsHtml}</div>` : ''}
       <textarea data-draft="${esc(card.id)}" placeholder="Or write your own answer…" rows="3"></textarea>
+      <label class="recovery"><input type="checkbox" data-recovery="${esc(card.id)}"> If the session has ended, allow a new run to deliver the answer (billable)</label>
       <button type="button" class="submit" data-submit="${esc(card.id)}">Answer</button>
       <div class="err" data-err="${esc(card.id)}"></div>
     </article>`;
@@ -679,9 +684,11 @@
     if (state.busy[cardId]) return;
     const card = list.querySelector(`[data-card="${CSS.escape(cardId)}"]`);
     const draft = card ? card.querySelector(`[data-draft="${CSS.escape(cardId)}"]`) : null;
+    const recovery = card ? card.querySelector(`[data-recovery="${CSS.escape(cardId)}"]`) : null;
     const err = card ? card.querySelector(`[data-err="${CSS.escape(cardId)}"]`) : null;
     const text = draft ? draft.value.trim() : '';
     const choice = state.selected[cardId] || '';
+    const allowRecovery = Boolean(recovery && recovery.checked);
     if (!choice && !text) {
       if (err) err.textContent = 'Choose an option or write your own answer.';
       return;
@@ -696,7 +703,7 @@
     try {
       await api('/api/answer', {
         method: 'POST',
-        body: JSON.stringify({ id: cardId, choice, text })
+        body: JSON.stringify({ id: cardId, choice, text, allow_recovery: allowRecovery })
       });
       showToast('Answer saved');
       delete state.selected[cardId];

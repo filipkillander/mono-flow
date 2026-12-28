@@ -4,6 +4,50 @@ All notable changes follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-28
+
+The store, the queue and the delivery worker belong to the active profile. A
+card is bound to the session that posted it, and anything that would reach
+another profile or start a new Hermes run requires explicit consent. Delivery
+children run with a minimal, profile-scoped environment.
+
+- Per-profile store: `~/.hermes/profiles/<profile>/mono-flow/flow.db` for a
+  named profile; the default profile keeps `~/.hermes/mono-flow/flow.db`.
+  `list`, `audit`, `flow`, notices and the Desktop page default to the active
+  profile, and `mono-flow migrate-store --from <legacy flow.db>` imports one
+  profile's existing rows once (idempotent, the old file is left untouched).
+- Queue and worker are scoped: `claim_deliveries()` claims only the active
+  profile's cards, and a worker never picks up another profile's answer.
+- Card binding: `create_card` binds a card to the session that posts it
+  (`$HERMES_SESSION_ID`); a different `session_id` is refused, and a verified
+  card records `session_verified`.
+- Consent gates: posting a card for another profile needs
+  `consent_cross_profile: true` (`--consent-cross-profile`); answering another
+  profile's card needs `allow_cross_profile` (`--allow-cross-profile`); a
+  recovery run for an ended session needs `allow_recovery` (`--allow-recovery`),
+  offered as a checkbox in the Desktop panel and the mobile page and off by
+  default. Without it the card ends as `undeliverable` with the reason
+  `recovery_not_consented`.
+- Profile-scoped child environment: the delivery helper and the recovery
+  command build the child environment from a strict allowlist (`core.child_env`)
+  plus the plugin's own `MONO_FLOW_*` settings, point `HERMES_HOME` at the
+  target profile and never inherit provider keys, service tokens or the
+  launcher's session. Verified with two profiles.
+- Desktop surfaces described as they are: a route and a sidebar entry from the
+  plugin SDK (`ROUTES_AREA`, `SIDEBAR_NAV_AREA`), keyboard handling in the page
+  and English strings; the session ledger reads `sessions.id`,
+  `sessions.source` and `messages` (no turn-lease table); the gateway fallback,
+  the billable recovery run, the optional `hermes send` notice and the Web Push
+  destination (the push endpoint the browser issued at subscription time) are
+  listed in the disclosure.
+- Installers: `install-mobile.sh` resolves the active profile and writes
+  `HERMES_HOME` and `HERMES_SESSION_PROFILE` into the LaunchAgent, keeping the
+  mobile mirror's token, VAPID keys and log beside the profile's store.
+- Schema version 5; existing stores migrate in place.
+- Tests: per-profile store and claim scoping, card binding, consent gates, the
+  allowlisted child environment with two profiles, store migration and the CLI
+  smoke.
+
 ## 0.7.1 - 2026-12-25
 
 - Documentation: the README has a Requirements section and

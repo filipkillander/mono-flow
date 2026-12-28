@@ -408,6 +408,7 @@ function Context({ text }) {
 function OpenCard({ card, onAnswer, onDismiss, busy, focused, onFocus, register }) {
   const [choice, setChoice] = useState('')
   const [text, setText] = useState('')
+  const [allowRecovery, setAllowRecovery] = useState(false)
   const options = card.options || []
   const recommended = card.recommended || ''
   const canSend = Boolean(choice || text.trim())
@@ -415,7 +416,7 @@ function OpenCard({ card, onAnswer, onDismiss, busy, focused, onFocus, register 
 
   function submit() {
     if (!canSend || busy) return
-    onAnswer(card.id, { choice, text: text.trim() })
+    onAnswer(card.id, { choice, text: text.trim(), allow_recovery: allowRecovery })
   }
 
   function dismiss() {
@@ -554,6 +555,28 @@ function OpenCard({ card, onAnswer, onDismiss, busy, focused, onFocus, register 
       },
       style: textarea,
     }),
+
+    el('label', {
+      key: 'recovery',
+      title: 'A recovery run starts a new Hermes turn and costs tokens. Leave this off to keep the answer in the flow only.',
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        marginTop: 8,
+        color: T.secondary,
+        fontSize: 12,
+        cursor: 'pointer',
+      },
+    }, [
+      el('input', {
+        key: 'check',
+        type: 'checkbox',
+        checked: allowRecovery,
+        onChange: event => setAllowRecovery(Boolean(event.target.checked)),
+      }),
+      'If the session has ended, allow a new run to deliver the answer (billable turn)',
+    ]),
 
     el('div', { key: 'actions', style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' } }, [
       el('button', {

@@ -125,6 +125,9 @@ class PushPollTest(unittest.TestCase):
         # The session check reads the profile's ledger, never the author's live
         # one: this test owns its own tiny profile root with one real session.
         os.environ["MONO_FLOW_PROFILES_ROOT"] = str(self.root / "profiles")
+        os.environ["HERMES_SESSION_PROFILE"] = "agent"
+        os.environ["HERMES_SESSION_ID"] = "test-session"
+        os.environ["HERMES_SESSION_SOURCE"] = "test"
         state_db = self.root / "profiles" / "agent" / "state.db"
         state_db.parent.mkdir(parents=True)
         conn = sqlite3.connect(state_db)
@@ -140,7 +143,13 @@ class PushPollTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
-        for key in ("MONO_FLOW_DB", "MONO_FLOW_PROFILES_ROOT"):
+        for key in (
+            "MONO_FLOW_DB",
+            "MONO_FLOW_PROFILES_ROOT",
+            "HERMES_SESSION_PROFILE",
+            "HERMES_SESSION_ID",
+            "HERMES_SESSION_SOURCE",
+        ):
             os.environ.pop(key, None)
 
     def test_poll_marks_a_card_seen_when_no_devices_exist(self):

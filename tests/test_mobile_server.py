@@ -30,6 +30,9 @@ class MobileServerTest(unittest.TestCase):
         # Own profile root with one real session: the session check reads the
         # ledger, never the author's live one.
         os.environ["MONO_FLOW_PROFILES_ROOT"] = str(cls.root / "profiles")
+        os.environ["HERMES_SESSION_PROFILE"] = "agent"
+        os.environ["HERMES_SESSION_ID"] = "test-session"
+        os.environ["HERMES_SESSION_SOURCE"] = "test"
         state_db = cls.root / "profiles" / "agent" / "state.db"
         state_db.parent.mkdir(parents=True)
         conn = sqlite3.connect(state_db)
@@ -70,7 +73,13 @@ class MobileServerTest(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
         cls.tmp.cleanup()
-        for key in ("MONO_FLOW_DB", "MONO_FLOW_PROFILES_ROOT"):
+        for key in (
+            "MONO_FLOW_DB",
+            "MONO_FLOW_PROFILES_ROOT",
+            "HERMES_SESSION_PROFILE",
+            "HERMES_SESSION_ID",
+            "HERMES_SESSION_SOURCE",
+        ):
             os.environ.pop(key, None)
 
     def request(self, method, path, body=None, cookie=None):

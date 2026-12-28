@@ -459,8 +459,12 @@ class SessionLedgerGateTests(unittest.TestCase):
         return data
 
     def test_a_truncated_session_id_is_refused_at_post(self):
-        with self.assertRaises(core.ValidationError) as caught:
-            core.create_card(self.payload(session_id=TRUNCATED_SESSION))
+        saved = os.environ.pop("HERMES_SESSION_ID", "")
+        try:
+            with self.assertRaises(core.ValidationError) as caught:
+                core.create_card(self.payload(session_id=TRUNCATED_SESSION))
+        finally:
+            os.environ["HERMES_SESSION_ID"] = saved
         message = str(caught.exception)
         self.assertIn("truncated", message)
         self.assertIn(LONG_SESSION, message)
@@ -468,19 +472,35 @@ class SessionLedgerGateTests(unittest.TestCase):
         self.assertEqual(core.list_cards("all"), [])
 
     def test_an_unknown_session_id_is_refused_at_post(self):
-        with self.assertRaises(core.ValidationError) as caught:
-            core.create_card(self.payload(session_id="local-" + "0" * 64))
+        saved = os.environ.pop("HERMES_SESSION_ID", "")
+        try:
+            with self.assertRaises(core.ValidationError) as caught:
+                core.create_card(self.payload(session_id="local-" + "0" * 64))
+        finally:
+            os.environ["HERMES_SESSION_ID"] = saved
         self.assertIn("does not exist", str(caught.exception))
+        self.assertEqual(core.list_cards("all"), [])
+
+    def test_a_card_bound_to_another_session_is_refused(self):
+        """The card belongs to the session that posts it, not any verified one."""
+        other = "local-" + "a" * 64
+        write_session_ledger(self.root, "agent", [LONG_SESSION, other])
+        with self.assertRaises(core.ValidationError) as caught:
+            core.create_card(self.payload(session_id=other))
+        self.assertIn("bind to the session that posts it", str(caught.exception))
         self.assertEqual(core.list_cards("all"), [])
 
     def test_a_verified_session_id_still_posts_normally(self):
         card, created = core.create_card(self.payload(session_id=LONG_SESSION))
         self.assertTrue(created)
         self.assertEqual(card["session_id"], LONG_SESSION)
+        self.assertEqual(card["session_verified"], 1)
         self.assertEqual(card["status"], "open")
         # The answer of a verified card is queued for delivery as before.
         answered = core.answer_card(card["id"], choice="Publish now")
         self.assertEqual(answered["delivery_state"], "pending")
+        self.assertEqual(answered["consent_recovery"], 0)
+        self.assertEqual(answered["consent_cross_profile"], 0)
 
     def test_the_env_session_is_verified_without_passing_session(self):
         card, created = core.create_card(self.payload())
@@ -496,16 +516,33 @@ class SessionLedgerGateTests(unittest.TestCase):
         self.assertEqual(card["delivery_state"], "none")
 
     def test_a_profile_without_a_ledger_cannot_post_for_a_session(self):
+        os.environ.pop("HERMES_SESSION_ID", None)
         with self.assertRaises(core.ValidationError) as caught:
-            core.create_card(self.payload(profile="missing", session_id=LONG_SESSION))
+            core.create_card(
+                self.payload(
+                    profile="missing",
+                    session_id=LONG_SESSION,
+                    consent_cross_profile=True,
+                )
+            )
         self.assertIn("does not exist", str(caught.exception))
 
     def test_an_unknown_profile_is_not_silently_accepted(self):
-        # The real profile is still verified: refusing here is about the id,
-        # not about the profile name the poster typed.
         card, created = core.create_card(self.payload(profile="agent", session_id=LONG_SESSION))
         self.assertTrue(created)
         self.assertEqual(card["profile"], "agent")
+
+    def test_a_card_for_another_profile_needs_explicit_consent(self):
+        saved = os.environ.pop("HERMES_SESSION_ID", "")
+        try:
+            with self.assertRaises(core.ValidationError) as caught:
+                core.create_card(
+                    self.payload(profile="other", session_id="local-" + "b" * 64)
+                )
+        finally:
+            os.environ["HERMES_SESSION_ID"] = saved
+        self.assertIn("consent", str(caught.exception))
+        self.assertEqual(core.list_cards("all"), [])
 
 
 class CloseAnsweredCardTests(unittest.TestCase):
@@ -933,22 +970,278 @@ class DefaultProfileFallbackTests(unittest.TestCase):
             "HERMES_HOME",
             "HERMES_SESSION_ID",
             "HERMES_SESSION_SOURCE",
+            "MONO_FLOW_ROOT",
         )
         saved = {key: os.environ.get(key) for key in keys}
-        try:
-            for key in keys:
-                os.environ.pop(key, None)
-            profile, agent, session_id, source = core._context_default()
-            self.assertEqual(profile, "default")
-            self.assertEqual(agent, "default")
-            self.assertEqual(session_id, "")
-            self.assertEqual(source, "agent")
-        finally:
-            for key, value in saved.items():
-                if value is None:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                for key in keys:
                     os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+                # An isolated root has no active_profile record, so nothing from
+                # the live host can decide the answer.
+                os.environ["MONO_FLOW_ROOT"] = tmp
+                profile, agent, session_id, source = core._context_default()
+                self.assertEqual(profile, "default")
+                self.assertEqual(agent, "default")
+                self.assertEqual(session_id, "")
+                self.assertEqual(source, "agent")
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+    def test_the_recorded_active_profile_is_the_fallback(self):
+        keys = (
+            "HERMES_SESSION_PROFILE",
+            "HERMES_PROFILE",
+            "HERMES_HOME",
+            "MONO_FLOW_ROOT",
+        )
+        saved = {key: os.environ.get(key) for key in keys}
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                for key in keys:
+                    os.environ.pop(key, None)
+                os.environ["MONO_FLOW_ROOT"] = tmp
+                (Path(tmp) / "active_profile").write_text("agent\n", encoding="utf-8")
+                self.assertEqual(core.active_profile(), "agent")
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+
+class ProfileScopedStoreTests(unittest.TestCase):
+    """The queue and the store belong to the active profile."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._saved = {
+            key: os.environ.get(key)
+            for key in (
+                "MONO_FLOW_ROOT",
+                "MONO_FLOW_DB",
+                "MONO_FLOW_PROFILES_ROOT",
+                "HERMES_SESSION_PROFILE",
+                "HERMES_PROFILE",
+                "HERMES_SESSION_ID",
+                "HERMES_SESSION_SOURCE",
+            )
+        }
+        os.environ.pop("MONO_FLOW_DB", None)
+        os.environ["MONO_FLOW_ROOT"] = str(self.root)
+        os.environ.pop("MONO_FLOW_PROFILES_ROOT", None)
+        os.environ["HERMES_SESSION_PROFILE"] = "agent"
+        os.environ["HERMES_SESSION_ID"] = "session-a"
+        os.environ["HERMES_SESSION_SOURCE"] = "desktop"
+        write_session_ledger(self.root, "agent", ["session-a"])
+        write_session_ledger(self.root, "other", ["session-o"])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def payload(self, **overrides):
+        data = {
+            "question": "Is the profile-scoped card ready?",
+            "options": ["Yes", "No"],
+            "recommended": "Yes",
+            "recommendation_reason": "The store belongs to one profile now.",
+            "context": "The per-profile store and queue are the subject of this test card.",
+        }
+        data.update(overrides)
+        return data
+
+    def test_the_store_path_is_per_profile(self):
+        self.assertEqual(
+            core.db_path(), self.root / "profiles" / "agent" / "mono-flow" / "flow.db"
+        )
+        os.environ["HERMES_SESSION_PROFILE"] = "default"
+        self.assertEqual(core.db_path(), self.root / "mono-flow" / "flow.db")
+
+    def test_a_card_for_another_profile_needs_consent_too(self):
+        os.environ["HERMES_SESSION_ID"] = "session-o"
+        with self.assertRaises(core.ValidationError) as caught:
+            core.create_card(self.payload(profile="other", session_id="session-o"))
+        self.assertIn("consent", str(caught.exception))
+        card, created = core.create_card(
+            self.payload(profile="other", session_id="session-o", consent_cross_profile=True)
+        )
+        self.assertTrue(created)
+        self.assertEqual(card["profile"], "other")
+        self.assertEqual(card["consent_cross_profile"], 1)
+
+    def test_answering_a_card_of_another_profile_needs_consent(self):
+        os.environ["HERMES_SESSION_ID"] = "session-o"
+        card, _ = core.create_card(
+            self.payload(profile="other", session_id="session-o", consent_cross_profile=True)
+        )
+        os.environ["HERMES_SESSION_ID"] = "session-a"
+        with self.assertRaises(core.ValidationError) as caught:
+            core.answer_card(card["id"], choice="Yes")
+        self.assertIn("allow_cross_profile", str(caught.exception))
+        answered = core.answer_card(card["id"], choice="Yes", allow_cross_profile=True)
+        self.assertEqual(answered["status"], "answered")
+        self.assertEqual(answered["consent_cross_profile"], 1)
+        self.assertEqual(answered["answered_profile"], "agent")
+
+    def test_the_worker_only_claims_its_own_profile(self):
+        # A card of another profile sits in the same store when it was posted
+        # with explicit consent and answered from here.
+        os.environ["HERMES_SESSION_ID"] = "session-o"
+        other, _ = core.create_card(
+            self.payload(profile="other", session_id="session-o", consent_cross_profile=True)
+        )
+        core.answer_card(other["id"], choice="Yes", allow_cross_profile=True)
+        self.assertEqual(core.claim_deliveries(), [])
+        self.assertEqual(core.list_cards("answered"), [])
+        self.assertEqual(
+            [item["id"] for item in core.claim_deliveries(profile="other")], [other["id"]]
+        )
+
+    def test_recovery_consent_is_recorded_and_defaults_to_zero(self):
+        card, _ = core.create_card(self.payload())
+        plain = core.answer_card(card["id"], choice="Yes")
+        self.assertEqual(plain["consent_recovery"], 0)
+        second, _ = core.create_card(self.payload(question="Allow a recovery run?"))
+        consented = core.answer_card(second["id"], choice="Yes", allow_recovery=True)
+        self.assertEqual(consented["consent_recovery"], 1)
+
+
+class ChildEnvTests(unittest.TestCase):
+    """A delivery child must not inherit the launcher's credentials."""
+
+    def test_secrets_and_launcher_session_never_reach_the_child(self):
+        secrets = {
+            "BWS_ACCESS_TOKEN": "bws-secret",
+            "OPENAI_API_KEY": "sk-test",
+            "ANTHROPIC_API_KEY": "sk-ant-test",
+            "GITHUB_TOKEN": "ghp_test",
+            "EMAIL_LUMI_PASSWORD": "mail-secret",
+            "HERMES_SESSION_ID": "session-launcher",
+            "HERMES_SESSION_PROFILE": "launcher",
+            "HERMES_SESSION_KEY": "session-key",
+        }
+        with mock_env(secrets):
+            env = core.child_env("agent")
+        for key in secrets:
+            self.assertNotIn(key, env, f"{key} leaked into the delivery child")
+        self.assertEqual(env["HERMES_HOME"], str(core.profile_home("agent")))
+        self.assertEqual(env["HERMES_PROFILE"], "agent")
+        self.assertEqual(env["HERMES_QUIET"], "1")
+        self.assertIn("PATH", env)
+        self.assertEqual(env.get("MONO_FLOW_DB"), os.environ.get("MONO_FLOW_DB"))
+
+    def test_two_profiles_get_two_profile_homes(self):
+        with mock_env({"HERMES_HOME": "/tmp/launcher-home"}):
+            first = core.child_env("alpha")
+            second = core.child_env("beta")
+        self.assertNotEqual(first["HERMES_HOME"], second["HERMES_HOME"])
+        self.assertEqual(first["HERMES_PROFILE"], "alpha")
+        self.assertEqual(second["HERMES_PROFILE"], "beta")
+        self.assertEqual(first["HERMES_HOME"], str(core.profile_home("alpha")))
+        self.assertEqual(second["HERMES_HOME"], str(core.profile_home("beta")))
+
+
+class _mock_env:
+    """Set environment keys for one block and restore exactly afterwards."""
+
+    def __init__(self, values: dict[str, str]):
+        self.values = values
+        self.saved: dict[str, str | None] = {}
+
+    def __enter__(self):
+        for key, value in self.values.items():
+            self.saved[key] = os.environ.get(key)
+            os.environ[key] = value
+        return self
+
+    def __exit__(self, *exc):
+        for key, value in self.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        return False
+
+
+def mock_env(values: dict[str, str]) -> _mock_env:
+    return _mock_env(values)
+
+
+class LegacyStoreMigrationTests(unittest.TestCase):
+    """A legacy shared store can be imported once, profile by profile."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._saved = {
+            key: os.environ.get(key)
+            for key in ("MONO_FLOW_ROOT", "MONO_FLOW_DB", "MOSO_UNUSED", "HERMES_SESSION_PROFILE", "HERMES_SESSION_ID")
+        }
+        os.environ.pop("MONO_FLOW_DB", None)
+        os.environ["MONO_FLOW_ROOT"] = str(self.root)
+        os.environ["HERMES_SESSION_PROFILE"] = "agent"
+        os.environ["HERMES_SESSION_ID"] = ""
+        write_session_ledger(self.root, "agent", ["session-a"])
+        write_session_ledger(self.root, "other", ["session-o"])
+        self.legacy = self.root / "legacy-flow.db"
+        os.environ["MONO_FLOW_DB"] = str(self.legacy)
+        self.agent_card, _ = core.create_card(
+            {
+                "question": "Is the legacy card imported?",
+                "options": ["Yes", "No"],
+                "recommended": "Yes",
+                "recommendation_reason": "It belongs to the agent profile.",
+                "context": "A legacy shared store holds rows of two profiles in this test.",
+            }
+        )
+        core.create_card(
+            {
+                "question": "Is the other profile's card imported?",
+                "options": ["Yes", "No"],
+                "recommended": "Yes",
+                "recommendation_reason": "It belongs to another profile.",
+                "context": "A legacy shared store holds rows of two profiles in this test.",
+                "profile": "other",
+                "session_id": "session-o",
+                "consent_cross_profile": True,
+            }
+        )
+        os.environ.pop("MONO_FLOW_DB", None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def test_only_the_active_profiles_rows_are_imported(self):
+        copied = core.migrate_store(self.legacy)
+        self.assertEqual(copied["cards"], 1)
+        self.assertEqual([card["id"] for card in core.list_cards("open")], [self.agent_card["id"]])
+        self.assertEqual(copied["events"], 1)
+        # Idempotent: a second import copies nothing new.
+        again = core.migrate_store(self.legacy)
+        self.assertEqual(again["cards"], 0)
+        self.assertEqual(again["notices"], 0)
+
+    def test_the_profile_store_is_the_default_target(self):
+        core.migrate_store(self.legacy)
+        self.assertTrue(
+            (self.root / "profiles" / "agent" / "mono-flow" / "flow.db").is_file()
+        )
 
 
 if __name__ == "__main__":

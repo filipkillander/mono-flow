@@ -425,7 +425,13 @@ class Handler(BaseHTTPRequestHandler):
             self._error(400, "id and one of choice/text are required")
             return
         try:
-            card = core.answer_card(card_id, choice=choice, text=text, via="mobile")
+            card = core.answer_card(
+                card_id,
+                choice=choice,
+                text=text,
+                via="mobile",
+                allow_recovery=bool(payload.get("allow_recovery")),
+            )
         except core.ValidationError as exc:
             self._error(400, str(exc))
             return

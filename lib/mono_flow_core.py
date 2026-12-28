@@ -1,9 +1,11 @@
 """Mono-flow store: one durable flow of questions, options and answers.
 
-The store is a single SQLite database shared by every Hermes profile on the
-gateway host. Agents write cards with the ``mono-flow`` CLI; the Hermes Desktop
-plugin reads and answers the same rows. No network port, no token, no second
-source of truth.
+The store belongs to one Hermes profile: the active profile's own SQLite
+database (``~/.hermes/profiles/<profile>/mono-flow/flow.db``; the default
+profile keeps ``~/.hermes/mono-flow/flow.db``). The queue, the delivery worker
+and the Desktop page all default to that profile. Agents write cards with the
+``mono-flow`` CLI; the Hermes Desktop plugin reads and answers the same rows.
+No network port, no token, no second source of truth.
 
 Design rules that matter:
 
@@ -40,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_QUESTION = 1200
 MAX_CONTEXT = 4000
 MAX_OPTIONS = 8
@@ -90,11 +92,110 @@ def _root() -> Path:
     return Path.home() / ".hermes"
 
 
+def _recorded_active_profile() -> str:
+    """Hermes' own record of the active profile on this host, if there is one."""
+    try:
+        return (_root() / "active_profile").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def active_profile() -> str:
+    """The profile this process works for.
+
+    The Hermes session variables win, then ``HERMES_HOME`` when it names a
+    profile directory, then Hermes' ``active_profile`` record, then ``default``.
+    The queue, the delivery worker and the store are all scoped to this profile
+    unless a call names another one explicitly.
+    """
+    profile = (
+        os.environ.get("HERMES_SESSION_PROFILE") or os.environ.get("HERMES_PROFILE") or ""
+    ).strip()
+    if not profile:
+        home = (os.environ.get("HERMES_HOME") or "").strip()
+        if home:
+            profile = Path(home).name
+    if profile in ("", "profiles", ".hermes", "hermes"):
+        profile = _recorded_active_profile()
+    profile = profile.strip()
+    if profile in ("", "profiles", ".hermes", "hermes"):
+        profile = "default"
+    return profile
+
+
+def profile_home(profile: str) -> Path:
+    """The profile's own Hermes home. The default profile lives in the root."""
+    name = (profile or "").strip()
+    if name in ("", "default"):
+        return _root()
+    return profiles_root() / name
+
+
 def db_path() -> Path:
+    """The active profile's own store; one queue per profile by default."""
     override = os.environ.get("MONO_FLOW_DB")
     if override:
         return Path(override).expanduser()
-    return _root() / "mono-flow" / "flow.db"
+    profile = active_profile()
+    if profile == "default":
+        return _root() / "mono-flow" / "flow.db"
+    return profiles_root() / profile / "mono-flow" / "flow.db"
+
+
+#: The only environment a delivery child inherits from its launcher. Provider
+#: keys, service tokens, secret-manager credentials and the launcher's own
+#: Hermes session stay in the parent: the child authenticates with the target
+#: profile's own configuration under ``HERMES_HOME``.
+CHILD_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "VIRTUAL_ENV",
+    "HERMES_AGENT_HOME",
+    "HERMES_ROOT",
+})
+#: The plugin's own configuration namespace is allowed through: it holds
+#: targets and timings, never credentials.
+CHILD_ENV_PREFIXES = ("MONO_FLOW_",)
+
+
+def child_env(profile: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """A minimal, profile-scoped environment for a delivery child process.
+
+    Copying the launcher's environment and only swapping ``HERMES_HOME`` keeps
+    every inherited credential: a child that starts a Hermes run would hold the
+    launcher's secrets instead of the target profile's. This builds the child
+    from an allowlist, points ``HERMES_HOME`` at the target profile and leaves
+    credentials to that profile's own configuration.
+    """
+    target = (profile or "").strip() or active_profile()
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in CHILD_ENV_ALLOWLIST or key.startswith(CHILD_ENV_PREFIXES)
+    }
+    env["HERMES_HOME"] = str(profile_home(target))
+    env["HERMES_PROFILE"] = target
+    env["HERMES_QUIET"] = "1"
+    if extra:
+        env.update({key: str(value) for key, value in extra.items()})
+    return env
 
 
 def log_path() -> Path:
@@ -306,7 +407,11 @@ CREATE TABLE IF NOT EXISTS cards (
     dedupe_key TEXT,
     image_path TEXT NOT NULL DEFAULT '',
     image_alt TEXT NOT NULL DEFAULT '',
-    image_source TEXT NOT NULL DEFAULT ''
+    image_source TEXT NOT NULL DEFAULT '',
+    session_verified INTEGER NOT NULL DEFAULT 0,
+    consent_recovery INTEGER NOT NULL DEFAULT 0,
+    consent_cross_profile INTEGER NOT NULL DEFAULT 0,
+    answered_profile TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS cards_dedupe_open
     ON cards(dedupe_key) WHERE dedupe_key IS NOT NULL;
@@ -357,6 +462,10 @@ _CARD_MIGRATIONS = (
     ("image_source", "TEXT NOT NULL DEFAULT ''"),
     ("closed_at", "REAL"),
     ("close_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("session_verified", "INTEGER NOT NULL DEFAULT 0"),
+    ("consent_recovery", "INTEGER NOT NULL DEFAULT 0"),
+    ("consent_cross_profile", "INTEGER NOT NULL DEFAULT 0"),
+    ("answered_profile", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -378,6 +487,72 @@ def init_db(conn: sqlite3.Connection) -> None:
         "UPDATE meta SET value=? WHERE key='schema_version' AND CAST(value AS INTEGER) < ?",
         (str(SCHEMA_VERSION), SCHEMA_VERSION),
     )
+
+
+def migrate_store(source: str | Path, profile: str | None = None) -> dict[str, int]:
+    """Copy one profile's rows from a legacy shared store into this store.
+
+    Earlier versions kept one ``flow.db`` for every profile on the host. The
+    store now belongs to one profile, so an existing install may import its own
+    rows once. The old file is left untouched, rows already present are kept as
+    they are, and nothing that belongs to another profile is copied.
+    """
+    want = (profile or "").strip() or active_profile()
+    source_path = Path(source).expanduser()
+    if not source_path.is_file():
+        raise ValidationError(f"no store to import from: {source_path}")
+    if source_path.resolve() == db_path().resolve():
+        raise ValidationError("the source is already this profile's store")
+    src = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True, timeout=5.0)
+    src.row_factory = sqlite3.Row
+    try:
+        cards = src.execute("SELECT * FROM cards WHERE profile = ?", (want,)).fetchall()
+        notices = src.execute("SELECT * FROM notices WHERE profile = ?", (want,)).fetchall()
+        events: dict[str, list[sqlite3.Row]] = {}
+        for card in cards:
+            events[card["id"]] = src.execute(
+                "SELECT ts, kind, detail FROM card_events WHERE card_id = ? ORDER BY id",
+                (card["id"],),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise ValidationError(f"cannot read {source_path}: {exc}") from None
+    finally:
+        src.close()
+    copied = {"cards": 0, "events": 0, "notices": 0}
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for table, rows, counter in (
+                ("cards", cards, "cards"),
+                ("notices", notices, "notices"),
+            ):
+                for row in rows:
+                    payload = dict(row)
+                    columns = ", ".join(payload)
+                    marks = ",".join("?" for _ in payload)
+                    cur = conn.execute(
+                        f"INSERT OR IGNORE INTO {table}({columns}) VALUES({marks})",
+                        tuple(payload.values()),
+                    )
+                    if not cur.rowcount:
+                        continue
+                    copied[counter] += 1
+                    if table == "cards":
+                        for event in events.get(row["id"], []):
+                            conn.execute(
+                                "INSERT INTO card_events(card_id, ts, kind, detail) "
+                                "VALUES(?,?,?,?)",
+                                (row["id"], event["ts"], event["kind"], event["detail"]),
+                            )
+                            copied["events"] += 1
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+    return copied
 
 
 def _event(conn: sqlite3.Connection, card_id: str, kind: str, detail: str = "") -> None:
@@ -436,14 +611,7 @@ def _normalize_options(raw: Any) -> list[dict[str, Any]]:
 
 
 def _context_default() -> tuple[str, str, str, str]:
-    profile = (
-        os.environ.get("HERMES_SESSION_PROFILE")
-        or os.environ.get("HERMES_PROFILE")
-        or Path(os.environ.get("HERMES_HOME", "")).name
-        or ""
-    )
-    if profile in ("", "profiles", ".hermes"):
-        profile = "default"
+    profile = active_profile()
     session_id = os.environ.get("HERMES_SESSION_ID", "")
     source = os.environ.get("HERMES_SESSION_SOURCE", "") or "agent"
     agent = profile
@@ -520,6 +688,7 @@ def validate_card(payload: dict[str, Any]) -> dict[str, Any]:
         payload.get("recommendation_reason") or payload.get("why"), MAX_REASON, "recommendation_reason"
     )
     profile, agent, session_id, source = _context_default()
+    origin_session = session_id
     profile = _clean(payload.get("profile"), 40) or profile
     agent = _clean(payload.get("agent"), 80) or agent
     session_id = _clean(payload.get("session_id") or payload.get("session"), 120) or session_id
@@ -539,7 +708,9 @@ def validate_card(payload: dict[str, Any]) -> dict[str, Any]:
         "profile": profile,
         "agent": agent,
         "session_id": session_id,
+        "origin_session_id": origin_session,
         "source": source,
+        "consent_cross_profile": bool(payload.get("consent_cross_profile")),
         "topic": _clean(payload.get("topic"), MAX_TOPIC),
         "question": question,
         "context": context,
@@ -556,16 +727,42 @@ def validate_card(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_card(payload: dict[str, Any], conn: sqlite3.Connection | None = None) -> tuple[dict[str, Any], bool]:
-    """Insert one card. Returns ``(card, created)``; a retry returns the open row.
+    """Insert one card bound to its active profile and a verified session.
 
-    A non-empty ``session_id`` must be a session in the profile's ledger. A card
-    posted against a truncated or unknown id can never be answered back — that
-    is how a card was stranded — so it is refused here instead.
+    The card is bound to the posting session (``$HERMES_SESSION_ID``): a
+    different ``session_id`` in the payload is refused, because an answer must
+    reach the session that asked. A non-empty ``session_id`` must exist in the
+    profile's ledger; a truncated or unknown id would leave a card whose answer
+    can never be delivered, so it is refused here instead.
+
+    The card lands in the active profile's queue. Posting for another profile
+    is refused unless the caller passes ``consent_cross_profile: true``, and the
+    answer then needs the same explicit consent again before it is delivered.
     """
     data = validate_card(payload)
+    profile = active_profile()
+    consent_cross = bool(data.get("consent_cross_profile"))
+    if data["profile"] != profile and not consent_cross:
+        raise ValidationError(
+            f"card profile '{data['profile']}' is not the active profile '{profile}': "
+            "a card for another profile needs explicit consent "
+            "(consent_cross_profile: true)"
+        )
+    if data["profile"] != profile and not data["session_id"]:
+        raise ValidationError(
+            "a card for another profile needs a session verified in that profile, "
+            "so the answer has somewhere to go"
+        )
+    if data["origin_session_id"] and data["session_id"] != data["origin_session_id"]:
+        raise ValidationError(
+            "the card must bind to the session that posts it ($HERMES_SESSION_ID): "
+            f"'{data['session_id']}' is not the posting session "
+            f"'{data['origin_session_id']}'"
+        )
     state, why = session_status(data["profile"], data["session_id"])
     if state == "invalid":
         raise ValidationError(why)
+    session_verified = 1 if state == "verified" else 0
     own = conn is None
     conn = conn or connect()
     try:
@@ -584,8 +781,9 @@ def create_card(payload: dict[str, Any], conn: sqlite3.Connection | None = None)
                     id, created_at, updated_at, profile, agent, session_id, source, topic,
                     question, context, options_json, recommended, recommendation_reason,
                     single_reason, priority, status, delivery_state, dedupe_key,
-                    image_path, image_alt, image_source
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    image_path, image_alt, image_source,
+                    session_verified, consent_cross_profile
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     card_id,
                     ts,
@@ -608,6 +806,8 @@ def create_card(payload: dict[str, Any], conn: sqlite3.Connection | None = None)
                     data["image_path"],
                     data["image_alt"],
                     data["image_source"],
+                    session_verified,
+                    1 if consent_cross else 0,
                 ),
             )
             _event(conn, card_id, "created", f"@{data['agent']} via {data['source']}")
@@ -969,7 +1169,10 @@ def list_cards(
     status: str = "open",
     limit: int = 200,
     conn: sqlite3.Connection | None = None,
+    profile: str | None = None,
 ) -> list[dict[str, Any]]:
+    """List cards of the active profile (or an explicitly named profile)."""
+    want = (profile or "").strip() or active_profile()
     own = conn is None
     conn = conn or connect()
     try:
@@ -980,28 +1183,32 @@ def list_cards(
             # reorder the list — a high-priority card created late belongs at
             # the end of the chronology, not ahead of older unanswered work.
             rows = conn.execute(
-                """SELECT * FROM cards WHERE status = 'open'
+                """SELECT * FROM cards WHERE status = 'open' AND profile = ?
                    ORDER BY created_at ASC, id ASC LIMIT ?""",
-                (limit,),
+                (want, limit),
             ).fetchall()
         elif status == "parked":
             rows = conn.execute(
-                "SELECT * FROM cards WHERE status = 'parked' ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                "SELECT * FROM cards WHERE status = 'parked' AND profile = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (want, limit),
             ).fetchall()
         elif status in ("answered", "dismissed", "expired"):
             rows = conn.execute(
-                "SELECT * FROM cards WHERE status = ? ORDER BY answered_at DESC, created_at DESC LIMIT ?",
-                (status, limit),
+                "SELECT * FROM cards WHERE status = ? AND profile = ? "
+                "ORDER BY answered_at DESC, created_at DESC LIMIT ?",
+                (status, want, limit),
             ).fetchall()
         elif status == "closed":
             rows = conn.execute(
-                "SELECT * FROM cards WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT ?",
-                (limit,),
+                "SELECT * FROM cards WHERE closed_at IS NOT NULL AND profile = ? "
+                "ORDER BY closed_at DESC LIMIT ?",
+                (want, limit),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM cards ORDER BY created_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM cards WHERE profile = ? ORDER BY created_at DESC LIMIT ?",
+                (want, limit),
             ).fetchall()
         return [row_to_card(row) for row in rows]
     finally:
@@ -1010,40 +1217,58 @@ def list_cards(
 
 
 def summary(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    want = active_profile()
     own = conn is None
     conn = conn or connect()
     try:
         counts = {row["status"]: row["n"] for row in conn.execute(
-            "SELECT status, COUNT(*) AS n FROM cards GROUP BY status"
+            "SELECT status, COUNT(*) AS n FROM cards WHERE profile = ? GROUP BY status",
+            (want,),
         )}
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         answered_today = conn.execute(
-            "SELECT COUNT(*) FROM cards WHERE status='answered' AND answered_at >= ?", (today,)
+            "SELECT COUNT(*) FROM cards WHERE status='answered' AND answered_at >= ? "
+            "AND profile = ?",
+            (today, want),
         ).fetchone()[0]
         pending_delivery = conn.execute(
             "SELECT COUNT(*) FROM cards WHERE delivery_state IN ('pending','delivering') "
-            "AND closed_at IS NULL"
+            "AND closed_at IS NULL AND profile = ?",
+            (want,),
         ).fetchone()[0]
         failed_delivery = conn.execute(
-            "SELECT COUNT(*) FROM cards WHERE delivery_state='failed' AND closed_at IS NULL"
+            "SELECT COUNT(*) FROM cards WHERE delivery_state='failed' AND closed_at IS NULL "
+            "AND profile = ?",
+            (want,),
         ).fetchone()[0]
         undeliverable = conn.execute(
-            "SELECT COUNT(*) FROM cards WHERE delivery_state='undeliverable' AND closed_at IS NULL"
+            "SELECT COUNT(*) FROM cards WHERE delivery_state='undeliverable' AND closed_at IS NULL "
+            "AND profile = ?",
+            (want,),
         ).fetchone()[0]
         admitted = conn.execute(
-            "SELECT COUNT(*) FROM cards WHERE delivery_state='admitted' AND closed_at IS NULL"
+            "SELECT COUNT(*) FROM cards WHERE delivery_state='admitted' AND closed_at IS NULL "
+            "AND profile = ?",
+            (want,),
         ).fetchone()[0]
         rejected = conn.execute(
-            "SELECT COUNT(*) FROM cards WHERE delivery_state='rejected' AND closed_at IS NULL"
+            "SELECT COUNT(*) FROM cards WHERE delivery_state='rejected' AND closed_at IS NULL "
+            "AND profile = ?",
+            (want,),
         ).fetchone()[0]
         unconfirmed = conn.execute(
-            "SELECT COUNT(*) FROM cards WHERE delivery_state='unconfirmed' AND closed_at IS NULL"
+            "SELECT COUNT(*) FROM cards WHERE delivery_state='unconfirmed' AND closed_at IS NULL "
+            "AND profile = ?",
+            (want,),
         ).fetchone()[0]
         closed = conn.execute(
-            "SELECT COUNT(*) FROM cards WHERE closed_at IS NOT NULL"
+            "SELECT COUNT(*) FROM cards WHERE closed_at IS NOT NULL AND profile = ?",
+            (want,),
         ).fetchone()[0]
         notices_unread = conn.execute(
-            "SELECT COUNT(*) FROM notices WHERE archived_at IS NULL AND read_at IS NULL"
+            "SELECT COUNT(*) FROM notices WHERE archived_at IS NULL AND read_at IS NULL "
+            "AND profile = ?",
+            (want,),
         ).fetchone()[0]
         return {
             "open": counts.get("open", 0),
@@ -1071,8 +1296,18 @@ def answer_card(
     choice: str = "",
     text: str = "",
     via: str = "desktop",
+    allow_recovery: bool = False,
+    allow_cross_profile: bool = False,
     conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
+    """Answer one card; delivery needs the same profile and explicit consent.
+
+    The answer is delivered back to the card's own session in the card's own
+    profile. Answering a card of another profile is refused unless the caller
+    passes ``allow_cross_profile``. A recovery run — a new, billable Hermes turn
+    when the session has ended — starts only when the answer carried
+    ``allow_recovery``.
+    """
     own = conn is None
     conn = conn or connect()
     try:
@@ -1080,6 +1315,7 @@ def answer_card(
         text = _clean(text, MAX_ANSWER)
         if not choice and not text:
             raise ValidationError("answer needs a choice or free text")
+        answerer = active_profile()
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
@@ -1094,16 +1330,41 @@ def answer_card(
             labels = [item["label"] for item in card.get("options", [])]
             if choice and labels and choice.casefold() not in {label.casefold() for label in labels}:
                 raise ValidationError("choice must match one of the card's options")
+            cross = bool(card.get("profile")) and card.get("profile") != answerer
+            if cross and not allow_cross_profile:
+                raise ValidationError(
+                    f"card belongs to profile '{card.get('profile')}', this is '{answerer}': "
+                    "delivering an answer to another profile needs explicit consent "
+                    "(allow_cross_profile)"
+                )
             answer = text or choice
             delivery = "pending" if card.get("profile") and card.get("session_id") else "none"
             ts = now()
             conn.execute(
                 """UPDATE cards SET status='answered', answer=?, answer_choice=?, answered_at=?,
-                   answered_via=?, delivery_state=?, delivery_attempts=0, delivery_error='',
+                   answered_via=?, answered_profile=?, consent_recovery=?, consent_cross_profile=?,
+                   delivery_state=?, delivery_attempts=0, delivery_error='',
                    next_attempt_at=?, updated_at=?, dedupe_key=NULL WHERE id=?""",
-                (answer, choice, ts, _clean(via, 40), delivery, ts if delivery == "pending" else None, ts, card_id),
+                (
+                    answer,
+                    choice,
+                    ts,
+                    _clean(via, 40),
+                    answerer,
+                    1 if allow_recovery else 0,
+                    1 if (cross and allow_cross_profile) else 0,
+                    delivery,
+                    ts if delivery == "pending" else None,
+                    ts,
+                    card_id,
+                ),
             )
-            _event(conn, card_id, "answered", f"{choice or ''}{' — ' if choice and text else ''}{text}"[:800])
+            _event(
+                conn,
+                card_id,
+                "answered",
+                f"{choice or ''}{' — ' if choice and text else ''}{text}"[:800],
+            )
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -1388,21 +1649,24 @@ def list_notices(
     conn = conn or connect()
     try:
         limit = max(1, min(500, int(limit)))
+        want = active_profile()
         if status == "unread":
             rows = conn.execute(
                 """SELECT * FROM notices WHERE archived_at IS NULL AND read_at IS NULL
-                   ORDER BY created_at DESC LIMIT ?""",
-                (limit,),
+                   AND profile = ? ORDER BY created_at DESC LIMIT ?""",
+                (want, limit),
             ).fetchall()
         elif status == "archived":
             rows = conn.execute(
-                "SELECT * FROM notices WHERE archived_at IS NOT NULL ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                "SELECT * FROM notices WHERE archived_at IS NOT NULL AND profile = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (want, limit),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM notices WHERE archived_at IS NULL ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                "SELECT * FROM notices WHERE archived_at IS NULL AND profile = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (want, limit),
             ).fetchall()
         return [row_to_notice(row) for row in rows]
     finally:
@@ -1421,7 +1685,9 @@ def mark_notice_read(
         ts = now()
         if all_notices:
             cur = conn.execute(
-                "UPDATE notices SET read_at=? WHERE read_at IS NULL AND archived_at IS NULL", (ts,)
+                "UPDATE notices SET read_at=? WHERE read_at IS NULL AND archived_at IS NULL "
+                "AND profile=?",
+                (ts, active_profile()),
             )
         else:
             if not notice_id:
@@ -1455,8 +1721,18 @@ def archive_notice(notice_id: str, conn: sqlite3.Connection | None = None) -> di
             conn.close()
 
 
-def claim_deliveries(limit: int = 20, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
-    """Atomically claim one session's pending answers; returns the claimed cards."""
+def claim_deliveries(
+    limit: int = 20,
+    profile: str | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Atomically claim one session's pending answers.
+
+    The claim is scoped to the active profile: a worker never reaches a card
+    that belongs to another profile unless the caller names that profile
+    explicitly.
+    """
+    want = (profile or "").strip() or active_profile()
     own = conn is None
     conn = conn or connect()
     try:
@@ -1465,11 +1741,11 @@ def claim_deliveries(limit: int = 20, conn: sqlite3.Connection | None = None) ->
             ts = now()
             first = conn.execute(
                 """SELECT profile, session_id FROM cards
-                   WHERE delivery_state='pending' AND session_id != '' AND profile != ''
+                   WHERE delivery_state='pending' AND session_id != '' AND profile = ?
                      AND closed_at IS NULL
                      AND COALESCE(next_attempt_at, 0) <= ?
                    ORDER BY answered_at ASC LIMIT 1""",
-                (ts,),
+                (want, ts),
             ).fetchone()
             if first is None:
                 conn.execute("COMMIT")
@@ -1516,6 +1792,10 @@ def retry_delivery(card_id: str, conn: sqlite3.Connection | None = None) -> dict
                 )
             if not row["profile"] or not row["session_id"]:
                 raise ValidationError("card has no profile or session to ping")
+            if row["profile"] != active_profile():
+                raise ValidationError(
+                    f"card belongs to profile '{row['profile']}'; retry it from that profile"
+                )
             conn.execute(
                 """UPDATE cards SET delivery_state='pending', delivery_attempts=0,
                    delivery_error='', next_attempt_at=?, updated_at=? WHERE id=?""",
@@ -2135,8 +2415,10 @@ def audit(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
         cards = [
             row_to_card(row)
             for row in conn.execute(
-                "SELECT * FROM cards WHERE status IN ('open','parked','answered') "
-                "OR delivery_state != 'none' ORDER BY created_at DESC"
+                "SELECT * FROM cards WHERE profile = ? AND "
+                "(status IN ('open','parked','answered') OR delivery_state != 'none') "
+                "ORDER BY created_at DESC",
+                (active_profile(),),
             ).fetchall()
         ]
         open_cards = [c for c in cards if c["status"] == "open"]

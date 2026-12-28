@@ -64,13 +64,13 @@ card_id="$(MONO_FLOW_ROOT="$smoke" HERMES_SESSION_PROFILE=default HERMES_SESSION
     --single-reason "Only one reasonable answer." \
     --context "CLI smoke against a temporary store; no real card is written to the flow." --json \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["created"] and d["card"]["id"].startswith("c"); print(d["card"]["id"])')"
-MONO_FLOW_ROOT="$smoke" python3 "$repo_root/lib/mono_flow_cli.py" audit --json \
+MONO_FLOW_ROOT="$smoke" HERMES_SESSION_PROFILE=default python3 "$repo_root/lib/mono_flow_cli.py" audit --json \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["counts"]["open"] == 1'
 
 # A truncated or unknown session id must be refused before any card exists.
 refusal="$(mktemp)"
 trap 'rm -rf "$smoke" "$refusal"' EXIT
-if MONO_FLOW_ROOT="$smoke" HERMES_SESSION_PROFILE=default HERMES_SESSION_ID=verify \
+if MONO_FLOW_ROOT="$smoke" HERMES_SESSION_PROFILE=default HERMES_SESSION_ID= \
   python3 "$repo_root/lib/mono_flow_cli.py" post \
     --question "Verify truncated id?" --option "Yes" \
     --single-reason "Only one reasonable answer." \
@@ -81,10 +81,23 @@ if MONO_FLOW_ROOT="$smoke" HERMES_SESSION_PROFILE=default HERMES_SESSION_ID=veri
 fi
 grep -q "truncated" "$refusal" || { echo "refusing: the refusal does not name truncation" >&2; exit 1; }
 
+# A card for another profile needs explicit consent, and the store is the
+# active profile's own: the card above landed under $smoke/mono-flow/.
+if MONO_FLOW_ROOT="$smoke" HERMES_SESSION_PROFILE=default HERMES_SESSION_ID=verify \
+  python3 "$repo_root/lib/mono_flow_cli.py" post \
+    --question "Verify cross profile?" --option "Yes" \
+    --single-reason "Only one reasonable answer." \
+    --context "CLI smoke that must be refused: another profile's card needs consent." \
+    --profile other --json >"$refusal" 2>&1; then
+  echo "refusing: a card for another profile was accepted without consent" >&2
+  exit 1
+fi
+grep -q "consent" "$refusal" || { echo "refusing: the refusal does not name consent" >&2; exit 1; }
+
 # The answered-but-undeliverable card has an explicit way out.
-MONO_FLOW_ROOT="$smoke" python3 "$repo_root/lib/mono_flow_cli.py" answer "$card_id" \
+MONO_FLOW_ROOT="$smoke" HERMES_SESSION_PROFILE=default python3 "$repo_root/lib/mono_flow_cli.py" answer "$card_id" \
   --text "Run" --json >/dev/null
-MONO_FLOW_ROOT="$smoke" python3 "$repo_root/lib/mono_flow_cli.py" close "$card_id" \
+MONO_FLOW_ROOT="$smoke" HERMES_SESSION_PROFILE=default python3 "$repo_root/lib/mono_flow_cli.py" close "$card_id" \
   --reason "Verify the close path against a temporary store." --json \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["closed"] and d["status"] == "answered" and d["answer"] == "Run"'
 

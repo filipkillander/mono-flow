@@ -115,6 +115,7 @@ def cmd_post(args: argparse.Namespace) -> int:
         "session_id": args.session or "",
         "source": args.source or "",
         "dedupe_key": args.dedupe_key or "",
+        "consent_cross_profile": bool(getattr(args, "consent_cross_profile", False)),
     }
     # The picture is validated and copied before the card exists, so a refused
     # image never leaves a card behind; a card that turns out to be a duplicate
@@ -253,9 +254,26 @@ def cmd_read(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_migrate(args: argparse.Namespace) -> int:
+    copied = core.migrate_store(args.source, args.profile or None)
+    if args.json:
+        print(json.dumps({"store": str(core.db_path()), "copied": copied}, ensure_ascii=False))
+    else:
+        print(
+            f"imported {copied['cards']} card(s), {copied['events']} event(s) and "
+            f"{copied['notices']} notice(s) into {core.db_path()}"
+        )
+    return 0
+
+
 def cmd_answer(args: argparse.Namespace) -> int:
     card = core.answer_card(
-        args.card_id, choice=args.choice or "", text=args.text or "", via=args.via
+        args.card_id,
+        choice=args.choice or "",
+        text=args.text or "",
+        via=args.via,
+        allow_recovery=bool(getattr(args, "allow_recovery", False)),
+        allow_cross_profile=bool(getattr(args, "allow_cross_profile", False)),
     )
     _print_card(card, args.json)
     return 0
@@ -351,6 +369,11 @@ def build_parser() -> argparse.ArgumentParser:
     post.add_argument("--source", default="")
     post.add_argument("--dedupe-key", default="")
     post.add_argument(
+        "--consent-cross-profile",
+        action="store_true",
+        help="explicit consent to post a card for another profile (it lands in the active profile's queue)",
+    )
+    post.add_argument(
         "--image",
         default="",
         help="a picture to show on the card: a local .png/.jpg/.webp file",
@@ -432,6 +455,16 @@ def build_parser() -> argparse.ArgumentParser:
     answer.add_argument("--choice", default="")
     answer.add_argument("--text", default="")
     answer.add_argument("--via", default="cli")
+    answer.add_argument(
+        "--allow-recovery",
+        action="store_true",
+        help="consent to a new recovery run (a billable Hermes turn) if the session has ended",
+    )
+    answer.add_argument(
+        "--allow-cross-profile",
+        action="store_true",
+        help="explicit consent to deliver an answer to a card of another profile",
+    )
     answer.add_argument("--json", action="store_true")
     answer.set_defaults(func=cmd_answer)
 
@@ -474,6 +507,15 @@ def build_parser() -> argparse.ArgumentParser:
     wait.add_argument("--poll", type=int, default=10)
     wait.add_argument("--json", action="store_true")
     wait.set_defaults(func=cmd_wait)
+
+    migrate = sub.add_parser(
+        "migrate-store",
+        help="import this profile's rows from a legacy shared flow.db into the profile's own store",
+    )
+    migrate.add_argument("--from", dest="source", required=True, help="path to the legacy flow.db")
+    migrate.add_argument("--profile", default="", help="defaults to the active profile")
+    migrate.add_argument("--json", action="store_true")
+    migrate.set_defaults(func=cmd_migrate)
 
     return parser
 

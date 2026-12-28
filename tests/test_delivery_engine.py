@@ -76,7 +76,7 @@ class DeliveryEngineTests(unittest.TestCase):
 
     def test_an_admission_is_not_a_receipt(self):
         original = delivery._ws_deliver
-        delivery._ws_deliver = lambda profile, session_id, prompt: (0, "admitted status=queued")
+        delivery._ws_deliver = lambda profile, session_id, prompt, allow_recovery=False: (0, "admitted status=queued")
         try:
             self.assertEqual(delivery._deliver_once(), 1)
         finally:
@@ -89,7 +89,7 @@ class DeliveryEngineTests(unittest.TestCase):
 
     def test_a_rejection_reply_is_rejected_not_delivered(self):
         original = delivery._ws_deliver
-        delivery._ws_deliver = lambda profile, session_id, prompt: (0, "admitted status=queued")
+        delivery._ws_deliver = lambda profile, session_id, prompt, allow_recovery=False: (0, "admitted status=queued")
         try:
             delivery._deliver_once()
         finally:
@@ -113,7 +113,7 @@ class DeliveryEngineTests(unittest.TestCase):
 
     def test_a_tool_step_without_text_is_not_a_receipt(self):
         original = delivery._ws_deliver
-        delivery._ws_deliver = lambda profile, session_id, prompt: (0, "admitted status=queued")
+        delivery._ws_deliver = lambda profile, session_id, prompt, allow_recovery=False: (0, "admitted status=queued")
         try:
             delivery._deliver_once()
         finally:
@@ -132,7 +132,7 @@ class DeliveryEngineTests(unittest.TestCase):
         conn.close()
         called: list[tuple] = []
         original = delivery._ws_deliver
-        delivery._ws_deliver = lambda *args: called.append(args) or (0, "admitted")
+        delivery._ws_deliver = lambda *args, **kw: called.append((args, kw)) or (0, "admitted")
         try:
             self.assertEqual(delivery._deliver_once(), 1)
         finally:
@@ -145,7 +145,7 @@ class DeliveryEngineTests(unittest.TestCase):
 
     def test_a_read_only_session_is_terminal(self):
         original = delivery._ws_deliver
-        delivery._ws_deliver = lambda profile, session_id, prompt: (
+        delivery._ws_deliver = lambda profile, session_id, prompt, allow_recovery=False: (
             1,
             "refused: session_read_only data={'reason': 'session_read_only'}",
         )
@@ -189,6 +189,102 @@ class DeliveryEngineTests(unittest.TestCase):
                 fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             probe.close()
+
+
+class DeliveryConsentTests(unittest.TestCase):
+    """A billable recovery run only starts from an answer that allowed it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        os.environ["MONO_FLOW_DB"] = str(root / "flow.db")
+        os.environ["MONO_FLOW_PROFILES_ROOT"] = str(root / "profiles")
+        os.environ["HERMES_SESSION_PROFILE"] = "agent"
+        os.environ["HERMES_SESSION_ID"] = SESSION
+        state_db = root / "profiles" / "agent" / "state.db"
+        state_db.parent.mkdir(parents=True)
+        conn = sqlite3.connect(state_db)
+        conn.execute(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT '',"
+            " started_at REAL NOT NULL DEFAULT 0, ended_at REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT, timestamp REAL)"
+        )
+        conn.execute(
+            "INSERT INTO sessions(id, source, started_at) VALUES(?, 'api_server', ?)",
+            (SESSION, time.time()),
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        for key in (
+            "MONO_FLOW_DB",
+            "MONO_FLOW_PROFILES_ROOT",
+            "HERMES_SESSION_PROFILE",
+            "HERMES_SESSION_ID",
+        ):
+            os.environ.pop(key, None)
+
+    def _answered_card(self, allow_recovery: bool) -> dict:
+        card = core.create_card(
+            {
+                "question": "Publish?",
+                "options": ["Yes", "No"],
+                "recommended": "Yes",
+                "recommendation_reason": "Ready.",
+                "context": "The publishing question's background: the file is reviewed and only waiting for the go-ahead.",
+            }
+        )[0]
+        return core.answer_card(card["id"], choice="Yes", allow_recovery=allow_recovery)
+
+    def test_an_unconsented_recovery_ends_undeliverable(self):
+        card = self._answered_card(allow_recovery=False)
+        seen: list[bool] = []
+        original = delivery._ws_deliver
+
+        def stub(profile, session_id, prompt, allow_recovery=False):
+            seen.append(allow_recovery)
+            return 4, "recovery_not_consented: the target session has ended"
+
+        delivery._ws_deliver = stub
+        try:
+            self.assertEqual(delivery._deliver_once(), 1)
+        finally:
+            delivery._ws_deliver = original
+        self.assertEqual(seen, [False])
+        state = core.get_card(card["id"])
+        self.assertEqual(state["delivery_state"], "undeliverable")
+        self.assertIn("recovery_not_consented", state["delivery_error"])
+        self.assertIsNone(state["next_attempt_at"])
+
+    def test_consent_reaches_the_delivery_child(self):
+        self._answered_card(allow_recovery=True)
+        seen: list[bool] = []
+        original = delivery._ws_deliver
+
+        def stub(profile, session_id, prompt, allow_recovery=False):
+            seen.append(allow_recovery)
+            return 0, "admitted status=queued"
+
+        delivery._ws_deliver = stub
+        try:
+            delivery._deliver_once()
+        finally:
+            delivery._ws_deliver = original
+        self.assertEqual(seen, [True])
+
+    def test_delivery_child_env_is_profile_scoped(self):
+        os.environ["BWS_ACCESS_TOKEN"] = "bws-secret"
+        try:
+            env = delivery._child_env("agent")
+        finally:
+            os.environ.pop("BWS_ACCESS_TOKEN", None)
+        self.assertNotIn("BWS_ACCESS_TOKEN", env)
+        self.assertEqual(env["HERMES_HOME"], str(core.profile_home("agent")))
+        self.assertEqual(env["HERMES_PROFILE"], "agent")
 
 
 if __name__ == "__main__":

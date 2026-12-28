@@ -207,7 +207,7 @@ class DeliveryRoutingTest(unittest.TestCase):
     """The answer must reach the chat's own runtime, and never quietly vanish."""
 
     def _deliver(self, *, runtime, token: str | None = "tok", dashboard=(0, "ok", ""),
-                 gateway=(0, "ok", "")):
+                 gateway=(0, "ok", ""), allow_recovery: bool = False):
         calls = {"dashboard": 0, "gateway": 0, "recovery": 0}
 
         def fake_dashboard(*_a, **_kw):
@@ -228,7 +228,7 @@ class DeliveryRoutingTest(unittest.TestCase):
              mock.patch.object(deliver_ws, "_gateway_delivery", side_effect=fake_gateway), \
              mock.patch.object(deliver_ws, "_recover_or_fail", side_effect=fake_recovery), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            rc = deliver_ws.deliver("default", "s1", PROMPT)
+            rc = deliver_ws.deliver("default", "s1", PROMPT, allow_recovery=allow_recovery)
         return rc, calls
 
     def test_ui_session_is_delivered_to_the_dashboard_only(self):
@@ -245,10 +245,27 @@ class DeliveryRoutingTest(unittest.TestCase):
 
     def test_read_only_goes_to_recovery_without_touching_the_gateway(self):
         rc, calls = self._deliver(
-            runtime=(0, 9119), dashboard=(1, "refused: session_read_only", "session_read_only")
+            runtime=(0, 9119),
+            dashboard=(1, "refused: session_read_only", "session_read_only"),
+            allow_recovery=True,
         )
         self.assertEqual(rc, 0)
         self.assertEqual(calls, {"dashboard": 1, "gateway": 0, "recovery": 1})
+
+    def test_read_only_without_consent_never_starts_a_billable_run(self):
+        stderr = io.StringIO()
+        with mock.patch.object(deliver_ws, "ui_runtime", return_value=(0, 9119)), \
+             mock.patch.object(deliver_ws, "dashboard_token", return_value="tok"), \
+             mock.patch.object(
+                 deliver_ws, "_dashboard_delivery",
+                 return_value=(1, "refused: session_read_only", "session_read_only"),
+             ), \
+             mock.patch.object(deliver_ws, "_recover") as recover, \
+             redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            rc = deliver_ws.deliver("default", "s1", PROMPT)
+        self.assertEqual(rc, deliver_ws.RECOVERY_NOT_CONSENTED)
+        recover.assert_not_called()
+        self.assertIn("recovery_not_consented", stderr.getvalue())
 
     def test_no_dashboard_uses_the_gateway(self):
         rc, calls = self._deliver(runtime=None)
@@ -387,6 +404,77 @@ class UnknownOutcomeRoutingTest(unittest.TestCase):
         self.assertTrue(deliver_ws._needs_recovery("refused: session not found"))
         self.assertTrue(deliver_ws._needs_recovery("refused: unknown data={'reason': 'not_found'}"))
         self.assertFalse(deliver_ws._needs_recovery("refused: transport TimeoutError"))
+
+
+class RecoveryChildEnvTest(unittest.TestCase):
+    """The recovery child gets a profile-scoped environment, never the launcher's."""
+
+    def _recover_env(self, profile: str, extra: dict[str, str]) -> dict[str, str]:
+        captured: dict[str, str] = {}
+
+        class Done:
+            returncode = 0
+            stdout = "RECOVERY_OK c1234567890ab"
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            captured.update(kwargs.get("env") or {})
+            captured["__cmd__"] = " ".join(str(part) for part in cmd)
+            return Done()
+
+        with mock.patch.object(deliver_ws.subprocess, "run", side_effect=fake_run), \
+             mock.patch.dict(os.environ, extra, clear=False):
+            rc, _out = deliver_ws._recover(profile, "s1", PROMPT)
+        self.assertEqual(rc, 0)
+        return captured
+
+    def test_two_profiles_get_their_own_home_and_no_inherited_secrets(self):
+        extra = {
+            "BWS_ACCESS_TOKEN": "bws-secret",
+            "OPENAI_API_KEY": "sk-test-key",
+            "HERMES_SESSION_ID": "session-launcher",
+            "HERMES_HOME": "/tmp/launcher-home",
+        }
+        first = self._recover_env("alpha", extra)
+        second = self._recover_env("beta", extra)
+        for env in (first, second):
+            for key in ("BWS_ACCESS_TOKEN", "OPENAI_API_KEY", "HERMES_SESSION_ID"):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["HERMES_QUIET"], "1")
+        self.assertNotEqual(first["HERMES_HOME"], second["HERMES_HOME"])
+        self.assertTrue(first["HERMES_HOME"].endswith("/alpha"))
+        self.assertTrue(second["HERMES_HOME"].endswith("/beta"))
+        self.assertEqual(first["HERMES_PROFILE"], "alpha")
+        self.assertEqual(second["HERMES_PROFILE"], "beta")
+        self.assertIn("-p alpha", first["__cmd__"])
+        self.assertIn("-p beta", second["__cmd__"])
+
+    def test_recovery_requires_explicit_consent(self):
+        with mock.patch.object(deliver_ws, "_recover") as recover, \
+             redirect_stderr(io.StringIO()) as stderr:
+            rc = deliver_ws._recover_or_fail("default", "s1", PROMPT, "session_read_only")
+        self.assertEqual(rc, deliver_ws.RECOVERY_NOT_CONSENTED)
+        recover.assert_not_called()
+        self.assertIn("recovery_not_consented", stderr.getvalue())
+        with mock.patch.object(deliver_ws, "_recover", return_value=(0, "RECOVERY_OK")) as recover, \
+             mock.patch.object(deliver_ws, "_notify") as notify, \
+             redirect_stdout(io.StringIO()):
+            rc = deliver_ws._recover_or_fail(
+                "default", "s1", PROMPT, "session_read_only", allow_recovery=True
+            )
+        self.assertEqual(rc, 0)
+        recover.assert_called_once()
+        notify.assert_called_once()
+
+
+class NotifyChildEnvTest(unittest.TestCase):
+    def test_notify_nothing_is_sent_when_no_channel(self):
+        with mock.patch.object(deliver_ws, "NOTIFY_CHANNEL", ""), \
+             mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(deliver_ws.subprocess, "run") as run:
+            os.environ.pop("MONO_FLOW_NOTIFY_CHANNEL", None)
+            deliver_ws._notify("mono-flow: test", "default")
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -143,16 +143,39 @@ class PluginApiTests(unittest.TestCase):
     def test_post_cards_refuses_a_truncated_session_id(self):
         """The dashboard route obeys the same session gate as the CLI."""
         truncated = SESSION_FULL[: len("local-") + 6]
-        with self.assertRaises(HTTPException) as caught:
-            self.api.post_card(self.make_payload(session_id=truncated))
+        saved = os.environ.pop("HERMES_SESSION_ID", "")
+        try:
+            with self.assertRaises(HTTPException) as caught:
+                self.api.post_card(self.make_payload(session_id=truncated))
+        finally:
+            os.environ["HERMES_SESSION_ID"] = saved
         self.assertEqual(caught.exception.status_code, 400)
         self.assertIn("truncated", caught.exception.detail)
         self.assertEqual(self.api.get_cards("all"), [])
 
     def test_post_cards_accepts_a_verified_session_id(self):
-        result = self.api.post_card(self.make_payload(session_id=SESSION_FULL))
+        saved = os.environ["HERMES_SESSION_ID"]
+        os.environ["HERMES_SESSION_ID"] = SESSION_FULL
+        try:
+            result = self.api.post_card(self.make_payload(session_id=SESSION_FULL))
+        finally:
+            os.environ["HERMES_SESSION_ID"] = saved
         self.assertTrue(result["created"])
         self.assertEqual(result["card"]["session_id"], SESSION_FULL)
+        self.assertEqual(result["card"]["session_verified"], 1)
+
+    def test_health_reports_the_active_profile(self):
+        self.assertEqual(self.api.health()["profile"], "agent")
+        self.assertTrue(self.api.health()["profile_scoped"])
+
+    def test_answer_carries_recovery_consent_to_the_store(self):
+        card = self.make_card()
+        result = self.api.post_answer(card["id"], {"choice": "Yes", "allow_recovery": True})
+        self.assertEqual(result["card"]["consent_recovery"], 1)
+        self.assertEqual(result["card"]["answered_profile"], "agent")
+        plain = self.make_card(question="Another question here?")
+        answered = self.api.post_answer(plain["id"], {"choice": "Yes"})
+        self.assertEqual(answered["card"]["consent_recovery"], 0)
 
     def test_close_route_closes_an_undeliverable_card(self):
         card = self.make_card()
@@ -187,7 +210,7 @@ class PluginApiTests(unittest.TestCase):
     def _stubbed_delivery(self, rc, tail):
         mock.patch.object(
             self.api.delivery, "_ws_deliver",
-            lambda profile, session_id, prompt: (rc, tail),
+            lambda profile, session_id, prompt, allow_recovery=False: (rc, tail),
         ).start()
         self.addCleanup(mock.patch.stopall)
 

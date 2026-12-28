@@ -22,10 +22,12 @@ policy platform is not `cli` (Desktop/TUI: `_may_run_unattended`); both paths
 use an ordinary (attended) `prompt.submit` instead.
 
 If the target session is ended/read-only, a new recovery session is started
-instead with the same card and answer. Then the answer is not lost: an agent
-gets it, does the work and reports. Exit 0 = the answer was handled.
+instead with the same card and answer — but only when the answer carried
+explicit consent, because a recovery run is a new, billable Hermes turn. Then
+the answer is not lost: an agent gets it, does the work and reports. Exit 0 =
+the answer was handled; exit 4 = recovery needed but not consented.
 
-Usage: deliver_ws.py <profile> <session_id> <prompt-file>
+Usage: deliver_ws.py [--allow-recovery] <profile> <session_id> <prompt-file>
 """
 from __future__ import annotations
 
@@ -41,6 +43,12 @@ import urllib.request
 import uuid
 from pathlib import Path
 from urllib.parse import quote
+
+_LIB = Path(__file__).resolve().parents[1] / "lib"
+if str(_LIB) not in sys.path:
+    sys.path.insert(0, str(_LIB))
+
+import mono_flow_core as core  # noqa: E402
 
 REPO_ROOT = Path(os.environ.get("HERMES_AGENT_HOME") or (Path.home() / ".hermes" / "hermes-agent"))
 PROFILES_ROOT = Path(os.environ.get("MONO_FLOW_PROFILES_ROOT") or (Path.home() / ".hermes" / "profiles"))
@@ -295,8 +303,7 @@ def _notify_channel() -> str:
     return (os.environ.get("MONO_FLOW_NOTIFY_CHANNEL") or NOTIFY_CHANNEL).strip()
 
 
-def _notify(text: str) -> None:
-    """Best-effort notice to the optional chat target. No-op when unset."""
+def _notify(text: str, profile: str = "") -> None:
     channel = _notify_channel()
     if not channel:
         return
@@ -307,21 +314,28 @@ def _notify(text: str) -> None:
             text=True,
             timeout=30,
             check=False,
+            env=core.child_env(profile or core.active_profile()),
         )
     except Exception:
         pass
+
+
+#: Exit code when the target session has ended and no explicit consent to start
+#: a new, billable recovery run was given.
+RECOVERY_NOT_CONSENTED = 4
 
 
 def _recover(profile: str, session_id: str, prompt: str) -> tuple[int, str]:
     """Run a fresh one-shot session with the card and the answer.
 
     Returns (0, output) only when the agent finished and printed RECOVERY_OK.
-    A missing marker is a failure, not a silent success.
+    A missing marker is a failure, not a silent success. The child gets a
+    minimal, profile-scoped environment: the target profile's ``HERMES_HOME``
+    and nothing inherited from the launcher, so no credential of another
+    profile follows along.
     """
     recovery_prompt = build_recovery_prompt(prompt, profile, session_id)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_SESSION_")}
-    env["HERMES_HOME"] = str(profile_home(profile))
-    env.setdefault("HERMES_QUIET", "1")
+    env = core.child_env(profile)
     workspace = profile_home(profile) / "workspace"
     try:
         proc = subprocess.run(
@@ -350,15 +364,27 @@ def _needs_recovery(detail: str) -> bool:
     return any(marker in lowered for marker in TERMINAL_MARKERS)
 
 
-def _recover_or_fail(profile: str, session_id: str, prompt: str, detail: str) -> int:
+def _recover_or_fail(
+    profile: str, session_id: str, prompt: str, detail: str, allow_recovery: bool = False
+) -> int:
     ids = ", ".join(card_ids_from_prompt(prompt)) or "unknown"
+    if not allow_recovery:
+        # A recovery run is a new Hermes turn and costs tokens. It starts only
+        # when the answer itself carried explicit consent.
+        print(
+            "recovery_not_consented: the target session has ended; starting a new "
+            "recovery run needs explicit consent on the answer",
+            file=sys.stderr,
+        )
+        return RECOVERY_NOT_CONSENTED
     rc, output = _recover(profile, session_id, prompt)
     if rc == 0:
         print(f"recovered session={session_id} detail={output[-300:]}")
         _notify(
             "mono-flow: answer handled\n"
             f"- Card {ids} was delivered via a new recovery session.\n"
-            f"- Original session {session_id} was read-only."
+            f"- Original session {session_id} was read-only.",
+            profile,
         )
         return 0
     print(f"recovery_failed: {output}", file=sys.stderr)
@@ -367,12 +393,13 @@ def _recover_or_fail(profile: str, session_id: str, prompt: str, detail: str) ->
         f"- 🔴 Card {ids} could not be delivered; original session {session_id} is read-only.\n"
         f"- {output[-500:]}\n\n"
         "**Suggested fix**\n"
-        "Open mono-flow and rerun the card manually."
+        "Open mono-flow and rerun the card manually.",
+        profile,
     )
     return 1
 
 
-def deliver(profile: str, session_id: str, prompt: str) -> int:
+def deliver(profile: str, session_id: str, prompt: str, allow_recovery: bool = False) -> int:
     """Deliver to the right runtime. Returns the process exit code."""
     runtime = ui_runtime(profile, session_id)
     if runtime is not None:
@@ -398,7 +425,9 @@ def deliver(profile: str, session_id: str, prompt: str) -> int:
                 return 3
             if reason not in OWNED_ELSEWHERE and reason != "dashboard_unreachable":
                 if _needs_recovery(f"{detail} {reason}"):
-                    return _recover_or_fail(profile, session_id, prompt, detail)
+                    return _recover_or_fail(
+                        profile, session_id, prompt, detail, allow_recovery=allow_recovery
+                    )
                 return 1
             if reason in OWNED_ELSEWHERE:
                 # Another runtime already owns the turn. Deliver there: there the
@@ -411,16 +440,28 @@ def deliver(profile: str, session_id: str, prompt: str) -> int:
         return 0
     print(detail, file=sys.stderr)
     if _needs_recovery(f"{detail} {_reason}"):
-        return _recover_or_fail(profile, session_id, prompt, detail)
+        return _recover_or_fail(profile, session_id, prompt, detail, allow_recovery=allow_recovery)
     return 1
 
 
-def main() -> int:
-    profile, session_id, prompt_path = sys.argv[1], sys.argv[2], sys.argv[3]
+def main(argv: list[str] | None = None) -> int:
+    """``deliver_ws.py [--allow-recovery] <profile> <session_id> <prompt-file>``."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    allow_recovery = False
+    while "--allow-recovery" in args:
+        args.remove("--allow-recovery")
+        allow_recovery = True
+    if len(args) != 3:
+        print(
+            "usage: deliver_ws.py [--allow-recovery] <profile> <session_id> <prompt-file>",
+            file=sys.stderr,
+        )
+        return 2
+    profile, session_id, prompt_path = args
     os.environ["HERMES_HOME"] = str(profile_home(profile))
     os.environ.setdefault("HERMES_QUIET", "1")
     prompt = Path(prompt_path).read_text(encoding="utf-8")
-    return deliver(profile, session_id, prompt)
+    return deliver(profile, session_id, prompt, allow_recovery=allow_recovery)
 
 
 if __name__ == "__main__":

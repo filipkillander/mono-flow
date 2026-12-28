@@ -21,7 +21,12 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_DB = Path.home() / ".hermes" / "mono-flow" / "flow.db"
+_LIB = HERE.parent / "lib"
+if str(_LIB) not in sys.path:
+    sys.path.insert(0, str(_LIB))
+
+import mono_flow_core as core  # noqa: E402
+DEFAULT_DB = None
 
 
 def _load_deliver_ws():
@@ -69,13 +74,14 @@ def _prompt(row: sqlite3.Row) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--card", required=True, help="card id")
-    parser.add_argument("--db", default=os.environ.get("MONO_FLOW_DB", str(DEFAULT_DB)))
+    parser.add_argument("--db", default=os.environ.get("MONO_FLOW_DB", ""),
+                        help="store path; default is the active profile's store")
     parser.add_argument("--dry-run", action="store_true", help="print the prompt only")
     parser.add_argument("--no-update", action="store_true", help="do not mark the card delivered")
     parser.add_argument("--notify", action="store_true", help="send the result to MONO_FLOW_NOTIFY_CHANNEL")
     args = parser.parse_args()
 
-    db = Path(args.db)
+    db = Path(args.db) if args.db else core.db_path()
     if not db.is_file():
         print(f"no store: {db}", file=sys.stderr)
         return 2

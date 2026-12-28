@@ -20,16 +20,25 @@ copies under a Hermes home are runtime outputs, never source.
 
 ## Runtime data
 
-The shared store is `~/.hermes/mono-flow/flow.db` (override with `MONO_FLOW_DB`).
-It is runtime data, not source: never commit it, never copy a real card into a
-test fixture, and never assume a copy on another machine is synchronized.
+Each profile has its own store, `<profile home>/mono-flow/flow.db` for the
+active profile (override with `MONO_FLOW_DB`). It is runtime data, not source:
+never commit it, never copy a real card into a test fixture, and never assume a
+copy on another machine is synchronized.
 
 ## Keep disclosures in sync
 
 `README.md` § "Boundaries and disclosures" lists what the plugin reads, spawns
-and sends (profile session ledgers, dashboard loopback token, recovery
-subprocess, `ps` scan, Web Push, optional notice channel). Update that section,
-and the catalog entry in `docs/catalog-entry.yaml`, when that behaviour changes.
+and sends (profile session ledgers, dashboard loopback token, gateway fallback,
+consent-gated recovery subprocess, `ps` scan, Web Push destination, optional
+notice channel, profile-scoped child environment). Update that section, and the
+catalog entry in `docs/catalog-entry.yaml`, when that behaviour changes.
+
+## Review checklist before a release or an upstream catalog PR
+
+`docs/review-checklist.md` holds the full list. In short: describe only what the
+pinned source does, read the disclosure line by line against the code, prove
+isolation with a two-profile test, and never pin a commit that is not the exact
+one you tested.
 
 ## Do not
 

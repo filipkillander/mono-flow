@@ -9,6 +9,21 @@ PLIST="$HOME/Library/LaunchAgents/ai.hermes.mono-flow-mobile.plist"
 LABEL="ai.hermes.mono-flow-mobile"
 PORT="${MONO_FLOW_MOBILE_PORT:-8943}"
 
+# The mirror serves the active profile's own store. Resolve the profile the
+# same way the plugin does: an explicit MONO_FLOW_PROFILE, then Hermes'
+# active_profile record, then the default profile.
+PROFILE="${MONO_FLOW_PROFILE:-${HERMES_SESSION_PROFILE:-}}"
+if [[ -z "$PROFILE" && -f "$HOME/.hermes/active_profile" ]]; then
+  PROFILE="$(tr -d '[:space:]' < "$HOME/.hermes/active_profile")"
+fi
+if [[ -z "$PROFILE" || "$PROFILE" == "default" ]]; then
+  PROFILE="default"
+  PROFILE_HOME="$HOME/.hermes"
+else
+  PROFILE_HOME="$HOME/.hermes/profiles/$PROFILE"
+fi
+STORE_DIR="$PROFILE_HOME/mono-flow"
+
 # Where mono_flow_core.py lives. MONO_FLOW_LIB wins; otherwise this checkout's
 # own lib/ (the code being installed, so a new version is not shadowed by an
 # older installed copy), then an installed copy (CLI install, default-profile
@@ -34,7 +49,7 @@ if ! LIB="$(resolve_lib)"; then
   exit 1
 fi
 
-install -d -m 700 "$DEST" "$HOME/.hermes/mono-flow"
+install -d -m 700 "$DEST" "$STORE_DIR"
 install -m 644 "$ROOT/mobile/index.html" "$DEST/index.html"
 install -m 644 "$ROOT/mobile/icon.svg" "$DEST/icon.svg"
 install -m 644 "$ROOT/mobile/icon-32.png" "$DEST/icon-32.png"
@@ -69,7 +84,7 @@ fi
 "$VENV/bin/python" -m pip install --quiet -r "$ROOT/mobile/requirements.txt"
 
 # Generate VAPID once; the private key stays in the runtime directory (0600).
-"$VENV/bin/python" - "$HOME/.hermes/mono-flow" "$DEST" <<'PY'
+"$VENV/bin/python" - "$STORE_DIR" "$DEST" <<'PY'
 import sys
 from pathlib import Path
 
@@ -82,10 +97,10 @@ if not push.ensure_vapid(root):
 print("VAPID keys ready")
 PY
 
-touch "$HOME/.hermes/mono-flow/mobile.log"
-chmod 600 "$HOME/.hermes/mono-flow/mobile.log"
+touch "$STORE_DIR/mobile.log"
+chmod 600 "$STORE_DIR/mobile.log"
 
-TOKEN_FILE="$HOME/.hermes/mono-flow/mobile_token"
+TOKEN_FILE="$STORE_DIR/mobile_token"
 if [[ ! -s "$TOKEN_FILE" ]]; then
   /usr/bin/python3 -c 'import secrets; print(secrets.token_urlsafe(32))' >"$TOKEN_FILE"
   chmod 600 "$TOKEN_FILE"
@@ -108,14 +123,16 @@ cat >"$PLIST" <<PLIST_EOF
   <dict>
     <key>MONO_FLOW_LIB</key><string>$LIB</string>
     <key>MONO_FLOW_MOBILE_PORT</key><string>$PORT</string>
+    <key>HERMES_HOME</key><string>$PROFILE_HOME</string>
+    <key>HERMES_SESSION_PROFILE</key><string>$PROFILE</string>
     <key>PYTHONUNBUFFERED</key><string>1</string>
   </dict>
   <key>WorkingDirectory</key><string>$DEST</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>$HOME/.hermes/mono-flow/mobile.log</string>
-  <key>StandardErrorPath</key><string>$HOME/.hermes/mono-flow/mobile.log</string>
+  <key>StandardOutPath</key><string>$STORE_DIR/mobile.log</string>
+  <key>StandardErrorPath</key><string>$STORE_DIR/mobile.log</string>
 </dict>
 </plist>
 PLIST_EOF

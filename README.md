@@ -21,27 +21,32 @@ The mobile mirror of the same flow (the desktop panel uses the same cards):
   Reads and answers through the backend's REST API.
 - **Backend:** `dashboard/plugin_api.py`, mounted under
   `/api/plugins/mono-flow`. Also owns the delivery heartbeat.
-- **Store:** one shared SQLite file on the gateway host,
-  `~/.hermes/mono-flow/flow.db`. Every profile on the same machine sees the
-  same flow.
+- **Store:** one SQLite file per profile, in the profile's own Hermes home:
+  `~/.hermes/profiles/<profile>/mono-flow/flow.db` (the default profile keeps
+  `~/.hermes/mono-flow/flow.db`). The queue, the worker and the Desktop page
+  default to the active profile, so a profile's flow shows that profile's cards
+  and answers reach that profile's sessions.
 - **CLI:** `lib/mono_flow_cli.py`, installed as
   `~/.hermes/mono-flow/bin/mono-flow`. This is how agents submit cards.
-- **Mobile:** `mobile/server.py`, a loopback server on `127.0.0.1:8943` with the
-  same store and its own token. It binds to loopback only; a TLS-terminating
-  reverse proxy in front of it (for example Tailscale Serve, which you configure
-  yourself) keeps the mobile view on your own private network without opening a
-  public port, and without a public tunnel.
+- **Mobile:** `mobile/server.py`, a loopback server on `127.0.0.1:8943` serving
+  the active profile's store with its own token. It binds to loopback only; a
+  TLS-terminating reverse proxy in front of it (for example Tailscale Serve,
+  which you configure yourself) keeps the mobile view on your own private
+  network without opening a public port, and without a public tunnel.
 - **Push:** `mobile/push.py` and `mobile/sw.js`. iOS 16.4+ receives Web Push
   when the PWA is on the Home Screen. VAPID keys and the device list live in
   `~/.hermes/mono-flow/` (0600), never in the repo. The notifier follows `flow.db`
   and pings only new open cards.
-- **Ping:** every 60 seconds the backend takes answered cards, groups them per
-  session and delivers via the attended ws route (`session.resume` +
-  `prompt.submit`). The answer lands in the same session and the agent continues
-  the work. An active turn lease is deferred without burning an attempt. A
-  terminal error (`session_read_only`, `invalid_params`, `session_not_found`,
-  `request_failed`) starts a new recovery session with the card and the answer
-  instead; only if that also fails does the card become "not delivered".
+- **Ping:** every 60 seconds the backend takes answered cards of the active
+  profile, groups them per session and delivers via the attended ws route
+  (`session.resume` + `prompt.submit`). The answer lands in the same session and
+  the agent continues the work. A terminal error (`session_read_only`,
+  `invalid_params`, `session_not_found`, `request_failed`) can start a new
+  recovery session with the card and the answer — a new, billable Hermes turn —
+  only when the answer carried explicit consent; otherwise the card ends as
+  "not delivered" with the reason `recovery_not_consented`. The delivery child
+  process runs with a minimal, profile-scoped environment: the target profile's
+  `HERMES_HOME` and nothing inherited from the launcher.
 
 ## Card contract
 
@@ -56,10 +61,16 @@ A card always carries:
 - free text, always, even when options exist;
 - `profile`, `agent` and `session_id` from the creating session.
 
+A card belongs to the profile that creates it. A card for another profile is
+refused unless the caller passes `consent_cross_profile: true`
+(`--consent-cross-profile`), and answering another profile's card needs
+`allow_cross_profile` (`--allow-cross-profile`). Answering never moves
+anything into another profile's queue.
+
 The CLI and the backend validate the same contract. An empty card or a card
 without free text cannot be created.
 
-### The session must exist
+### The session must exist and is bound
 
 `session_id` is the card's way back. Therefore `create_card` looks up a given
 id in the profile's `state.db` and refuses it when it is truncated, unknown or
@@ -69,9 +80,21 @@ been enough; the lookup decides and the error names the full id. Accepting such
 an id leaves a card whose answer can never be delivered, which is the error
 class the gate closes.
 
+The card also binds to the session that posts it: a `session_id` different from
+`$HERMES_SESSION_ID` is refused, and a verified card records
+`session_verified: 1`.
+
 An empty `session_id` is still allowed: a card from a script or a job has no
 session to ping, and the answer stays in the flow. `audit` flags it as
 `missing_session`, just as before.
+
+### Consent for recovery
+
+A recovery run for an ended session is a new, billable Hermes turn. It starts
+only when the answer carried `allow_recovery: true` (`--allow-recovery`, or the
+checkbox in the Desktop panel and the mobile page, off by default). Without it
+the card ends as `undeliverable` with `recovery_not_consented`, and nothing is
+billed.
 
 ### Closing an answered card without delivery
 
@@ -178,7 +201,8 @@ Every setting is an environment variable; nothing personal is compiled in.
 | Variable | Default | Meaning |
 |---|---|---|
 | `MONO_FLOW_ROOT` | `~/.hermes` | Hermes root the store and profile ledgers are found under |
-| `MONO_FLOW_DB` | `<root>/mono-flow/flow.db` | Path to the shared store |
+| `MONO_FLOW_DB` | the active profile's store | Path to the store; default is `<profile home>/mono-flow/flow.db` for the active profile (`~/.hermes/profiles/<profile>/mono-flow/flow.db`, or `~/.hermes/mono-flow/flow.db` for the default profile) |
+| `MONO_FLOW_PROFILE` | active profile | Profile `install-mobile.sh` serves; resolved from this, or `HERMES_SESSION_PROFILE`, or Hermes' `active_profile` record |
 | `MONO_FLOW_PROFILES_ROOT` | `<root>/profiles` | Where per-profile `state.db` ledgers live |
 | `MONO_FLOW_NOTIFY_CHANNEL` | unset | Optional `hermes send --to` target for recovery notices (for example `discord:<channel-id>`). Unset means no notice is sent. |
 | `MONO_FLOW_VAPID_SUBJECT` | this repository's URL | VAPID `sub` claim for Web Push |
@@ -216,12 +240,14 @@ On an ordinary desktop browser, for example Chrome on a laptop, the same bell
 works without a Home Screen. There it is enough to click and allow
 notifications.
 
-The server reads `flow.db` every 20 seconds and sends only for new open cards.
-The notification shows the topic, not the question, so customer text does not
-end up on the lock screen. It dedupes per card id, tries five times and removes
-a subscription that answers 404/410. The VAPID private key and the device list
-live 0600 in `~/.hermes/mono-flow/`. If you remove the icon from the Home Screen
-the subscription dies; add it again and enable again.
+The server reads the profile's `flow.db` every 20 seconds and sends only for new
+open cards. The notification shows the topic, not the question, so customer text
+does not end up on the lock screen. It dedupes per card id, tries five times and
+removes a subscription that answers 404/410. The VAPID private key and the
+device list live 0600 in the profile's store directory
+(`~/.hermes/profiles/<profile>/mono-flow/`, or `~/.hermes/mono-flow/` for the
+default profile). If you remove the icon from the Home Screen the subscription
+dies; add it again and enable again.
 
 ## Time and drafts
 
@@ -252,28 +278,41 @@ mouse:
 The free-text field keeps normal text input. There **⌘Enter** sends the answer.
 
 Install the backend in every profile whose Desktop should be able to open the
-flow. All backends read the same store, so the flow is identical regardless of
-active profile.
+flow. Each profile has its own store, its own queue and its own worker, so the
+flow you see is the flow of the profile you are connected to; use
+`mono-flow migrate-store --from <legacy flow.db>` once to bring an earlier
+shared store's rows for this profile across.
 
 ## Boundaries and disclosures
 
 What a user should know before installing:
 
-- **Local data it reads and writes.** One shared SQLite store at
-  `~/.hermes/mono-flow/flow.db`. It also reads profile session ledgers
+- **Local data it reads and writes.** One SQLite store per profile at
+  `<profile home>/mono-flow/flow.db`. It also reads profile session ledgers
   (`~/.hermes/profiles/<profile>/state.db`, read-only): `sessions.id` and
-  `sessions.source` to validate and label a card, and the session's `messages`
-  and turn-lease state to confirm an answer was admitted. It never rewrites a
-  session transcript.
+  `sessions.source` to validate and label a card, and `messages` to confirm an
+  answer was admitted. It never rewrites a session transcript.
 - **How an answer is delivered.** The heartbeat (inside the backend, every
   `MONO_FLOW_TICK` seconds) calls Hermes' attended dashboard websocket
   (`session.resume` + `prompt.submit`) with the dashboard's own loopback session
   token, read from the Hermes dashboard page (`GET http://127.0.0.1:<port>/`),
-  so the answer lands in the session that created the card. If that
-  session has ended, the recovery path starts a new Hermes run as a subprocess:
-  `hermes -p <profile> -z <prompt>` (cwd: the profile's workspace), and a
-  recovery notice may go to the optional `MONO_FLOW_NOTIFY_CHANNEL` target via
-  `hermes send`.
+  so the answer lands in the session that created the card. When the desktop
+  does not answer (no token, unreachable or another runtime owns the turn) the
+  delivery falls back to the Hermes local gateway client
+  (`hermes_cli.gateway_client.connect_gateway`, loopback websocket). If the
+  target session has ended, the recovery path starts a new Hermes run as a
+  subprocess: `hermes -p <profile> -z <prompt>` (cwd: the profile's workspace).
+  That is a new, billable Hermes turn and it starts **only when the answer gave
+  explicit consent** (`allow_recovery`); otherwise the card ends as
+  `undeliverable`/`recovery_not_consented`. A recovery notice may go to the
+  optional `MONO_FLOW_NOTIFY_CHANNEL` target via `hermes send`.
+- **Profile-scoped child environment.** The delivery helper and the recovery
+  command build the child environment from a strict allowlist (`core.child_env`):
+  `PATH`, `HOME`, `TMPDIR`/`TEMP`/`TMP`, locale, `TERM`, `SSL_CERT_FILE`,
+  `USER`, `LOGNAME`, `SHELL`, `LANG`, plus `HERMES_HOME`, `HERMES_PROFILE`,
+  `HERMES_QUIET` and the plugin's own `MONO_FLOW_*` settings. `HERMES_HOME`
+  points at the target profile; provider keys, service tokens and the launcher's
+  session variables are not inherited. Verified with two profiles.
 - **Private core imports.** `scripts/deliver_ws.py` imports
   `hermes_cli.gateway_client` (`GatewayClient`, `GatewayClientError`,
   `GatewayRPCError`, `connect_gateway`). `hermes plugins validate` reports the
@@ -290,18 +329,24 @@ What a user should know before installing:
   registers no service) is an alternative supervised worker holding
   `delivery.lock` that an operator can run under their own process supervisor.
   The optional mobile mirror (`scripts/install-mobile.sh`) installs a LaunchAgent
-  on `127.0.0.1:8943` and re-execs into its own venv on start; the installer
-  runs `pip install pywebpush` from PyPI. The installer scripts read the Hermes
-  home (`active-profile.json`, `config.yaml`) and `install-desktop.sh` runs
-  `git ls-remote origin`.
+  on `127.0.0.1:8943` for the resolved profile's store and re-execs into its own
+  venv on start; the installer runs `pip install pywebpush` from PyPI. The
+  installer scripts read the Hermes home (`active_profile`, `config.yaml`) and
+  `install-desktop.sh` runs `git ls-remote origin`.
 - **Network calls.** No third-party calls except optional Web Push messages to
-  the browser push service endpoints the user subscribed from (for example
-  Apple, Mozilla or Chrome push services), only when the phone mirror is set up
-  and notifications are enabled. Optional chat notice via `hermes send --to`
-  to the configured target; unset sends nothing.
+  the endpoint the browser issued when the user subscribed (an Apple, Mozilla
+  or Chrome push service — the destination is chosen by the browser at
+  subscription time, not by this plugin), only when the phone mirror is set up
+  and notifications are enabled. Optional chat notice via `hermes send --to` to
+  the configured target is an external delivery when set; unset sends nothing.
+  Delivery to the desktop uses the loopback dashboard or the loopback gateway.
+- **Desktop surfaces.** The Desktop page registers a route and a sidebar entry
+  through the plugin SDK (`ROUTES_AREA`, `SIDEBAR_NAV_AREA`). There is no
+  palette command and no SDK keybind; keyboard handling lives in the page, and
+  the strings are English only.
 - **Credentials.** The mobile access token, VAPID key pair and push
-  subscriptions are generated locally under `~/.hermes/mono-flow/` (0600) and
-  are never in this repository or in a card.
+  subscriptions are generated locally under the profile's store directory
+  (0600) and are never in this repository or in a card.
 - **A card holds questions and answers, not whole sessions.** The transcript
   stays in Hermes `state.db`. No secrets, tokens or private file paths belong
   in a card.

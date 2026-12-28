@@ -1,18 +1,18 @@
 """Profile-scoped backend API for Mono-flow.
 
-The API serves the Hermes Desktop page. The deterministic delivery heartbeat
-lives in ``lib/mono_flow_delivery.py``: answered cards whose creating session is
-known are delivered back to that session via the attended ws route
-(scripts/deliver_ws.py: ``session.resume`` + ``prompt.submit``). The same engine
-runs as a supervised standalone process, so a dashboard restart never leaves the
-flow without a heartbeat. The store itself is shared by every profile on the
-host, so one flow is visible whichever profile the Desktop is connected to.
+The API serves the Hermes Desktop page of one profile. The store, the queue and
+the delivery heartbeat all belong to the active profile: a profile's flow shows
+that profile's cards and delivers answers back to that profile's sessions. The
+deterministic delivery heartbeat lives in ``lib/mono_flow_delivery.py``:
+answered cards whose creating session is known are delivered back to that
+session via the attended ws route (scripts/deliver_ws.py: ``session.resume`` +
+``prompt.submit``). The same engine runs as a supervised standalone process, so
+a dashboard restart never leaves the flow without a heartbeat.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -49,7 +49,8 @@ def health() -> dict[str, object]:
     return {
         "ok": database == "ok",
         "plugin": PLUGIN_ID,
-        "profile_scoped": bool(os.environ.get("HERMES_HOME")),
+        "profile": core.active_profile(),
+        "profile_scoped": True,
         "database": database,
         "delivery_tick_seconds": TICK_SECONDS,
         "worker_started": delivery.worker_started,
@@ -101,6 +102,8 @@ def post_answer(card_id: str, payload: dict) -> dict[str, object]:
             choice=str(payload.get("choice") or ""),
             text=str(payload.get("text") or ""),
             via=str(payload.get("via") or "desktop"),
+            allow_recovery=bool(payload.get("allow_recovery")),
+            allow_cross_profile=bool(payload.get("allow_cross_profile")),
         )
     except core.ValidationError as exc:
         raise HTTPException(400, str(exc)) from None

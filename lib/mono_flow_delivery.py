@@ -72,22 +72,9 @@ def acquire_worker_lock() -> bool:
         return False
 
 
-def _child_env() -> dict[str, str]:
-    env = dict(os.environ)
-    for key in (
-        "HERMES_SESSION_ID",
-        "HERMES_SESSION_KEY",
-        "HERMES_SESSION_PROFILE",
-        "HERMES_SESSION_SOURCE",
-        "HERMES_SESSION_PLATFORM",
-        "HERMES_SESSION_CHAT_ID",
-        "HERMES_GATEWAY_SESSION",
-    ):
-        env.pop(key, None)
-    env["HERMES_QUIET"] = "1"
-    # A resumed run must never inherit the dashboard's request-scoped identity.
-    env.pop("HERMES_TURN_LEASE_TIMEOUT", None)
-    return env
+def _child_env(profile: str) -> dict[str, str]:
+    """The delivery child's environment: the target profile's own, nothing inherited."""
+    return core.child_env(profile)
 
 
 def _prompt(cards: list[dict]) -> str:
@@ -142,7 +129,12 @@ def _delivery_python() -> str:
     return fallback
 
 
-def _ws_deliver(profile: str, session_id: str, prompt_text: str) -> tuple[int, str]:
+def _ws_deliver(
+    profile: str,
+    session_id: str,
+    prompt_text: str,
+    allow_recovery: bool = False,
+) -> tuple[int, str]:
     """Attended ws delivery (deliver_ws.py): upstream refuses `hermes --resume -z` for
     sessions whose policy platform is not `cli` (Desktop/TUI: _may_run_unattended);
     an ordinary prompt.submit always goes through. Exit 0 = admission received."""
@@ -151,10 +143,12 @@ def _ws_deliver(profile: str, session_id: str, prompt_text: str) -> tuple[int, s
         handle.write(prompt_text)
         prompt_file = handle.name
     command = [_delivery_python(), str(script), profile, session_id, prompt_file]
+    if allow_recovery:
+        command.append("--allow-recovery")
     try:
         result = subprocess.run(  # noqa: S603 — fixed arguments, no shell
             command, text=True, capture_output=True, timeout=300,
-            env=_child_env(), cwd=str(Path.home()), check=False)
+            env=_child_env(profile), cwd=str(Path.home()), check=False)
         tail = (result.stdout or "")[-800:] + (result.stderr or "")[-1500:]
         return result.returncode, tail.strip() or "no output"
     finally:
@@ -171,6 +165,16 @@ def _deliver_once() -> int:
     profile = cards[0]["profile"]
     session_id = cards[0]["session_id"]
     ids = [card["id"] for card in cards]
+    # The worker only delivers inside its own profile. A card bound for another
+    # profile was answered with explicit consent; without it, nothing is sent.
+    if profile != core.active_profile() and not all(card.get("consent_cross_profile") for card in cards):
+        reason = "cross-profile delivery needs explicit consent; nothing was delivered"
+        core.mark_undeliverable(ids, reason)
+        _log(f"rejected profile={profile} session={session_id} cards={ids}: {reason}")
+        return len(ids)
+    # A recovery run is a new, billable Hermes turn: only an answer that carried
+    # explicit consent may start one.
+    allow_recovery = all(bool(card.get("consent_recovery")) for card in cards)
     # A scheduled job chat only runs its own job. Sending a flow answer
     # there only gives a rejection, which used to look like a delivery. Refuse
     # here instead and leave a visible, terminal reason.
@@ -185,7 +189,7 @@ def _deliver_once() -> int:
     # No busy lock: the answer is sent with `queued=True` and placed behind a
     # running turn instead of waiting it out.
     try:
-        rc, tail = _ws_deliver(profile, session_id, _prompt(cards))
+        rc, tail = _ws_deliver(profile, session_id, _prompt(cards), allow_recovery=allow_recovery)
     except Exception as exc:  # noqa: BLE001 - the heartbeat must survive one bad spawn
         core.mark_delivery(ids, False, f"{type(exc).__name__}: {exc}")
         _log(f"failed profile={profile} session={session_id} cards={ids}: {exc}")
@@ -201,6 +205,14 @@ def _deliver_once() -> int:
         # double answer, so the card stays in an honest unknown state.
         core.mark_delivery_unknown(ids, f"outcome unknown, no retry: {tail}".strip())
         _log(f"delivery_unknown profile={profile} session={session_id} cards={ids}")
+        return len(ids)
+    if rc == 4 or "recovery_not_consented" in tail.lower():
+        reason = (
+            "the target session has ended and starting a new recovery run needs "
+            "explicit consent"
+        )
+        core.mark_undeliverable(ids, f"recovery_not_consented — {reason}")
+        _log(f"undeliverable profile={profile} session={session_id} cards={ids}: {reason}")
         return len(ids)
     # The target session is ended/read-only: a terminal, honest state.
     if "session_read_only" in tail.lower():
