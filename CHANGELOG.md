@@ -4,6 +4,22 @@ All notable changes follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.9.0 - 2027-01-02
+
+- An answer is never written into another person's chat. A card's session is
+  where the question came from, and that is not always the person running the
+  flow; delivering the answer there replied into someone else's conversation
+  with technical text they had not asked for. Chat sessions (photon, iMessage,
+  sms, Discord, WhatsApp, Signal, Telegram, Slack, Teams, Matrix) whose peer is
+  not listed in the optional `principals.json` beside the store are now
+  redirected: the answer is worked in the most recent attended (non-chat)
+  session, `cards.delivery_target` records where it went, and the confirmation
+  proof is read from that session. Without an attended session the card ends
+  `undeliverable` and nothing is sent anywhere.
+- `delivery_target_for_session` and `session_identity` make the decision
+  readable on its own: `block` for a scheduled job chat, `redirect` for another
+  person's conversation, `deliver` for the human's own surface.
+
 ## 0.8.1 - 2026-12-28
 
 - Second hardening pass: profile names are validated in `profile_home()` so

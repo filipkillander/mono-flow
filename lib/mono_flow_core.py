@@ -371,6 +371,162 @@ def now() -> float:
     return time.time()
 
 
+HUMAN_CHAT_SOURCES = frozenset({
+    "photon", "imessage", "sms", "discord", "whatsapp", "signal", "telegram",
+    "slack", "teams", "matrix",
+})
+
+
+def session_identity(profile: str, session_id: str) -> tuple[str, str]:
+    """``(source, session_key)`` for one session, read-only.
+
+    ``session_key`` names the peer a chat session belongs to (a phone number, a
+    user id); an empty string means the ledger has no such column or no value.
+    """
+    session_id = (session_id or "").strip()
+    if not session_id:
+        return "", ""
+    path = session_db_path(profile)
+    if not path.is_file():
+        return "", ""
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+            select = "source, session_key" if "session_key" in columns else "source, '' AS session_key"
+            row = conn.execute(
+                f"SELECT {select} FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return "", ""
+    if row is None:
+        return "", ""
+    return str(row[0] or ""), str(row[1] or "")
+
+
+def principals() -> dict[str, list[str]]:
+    """Peer identities that are the human's own chats, per session source.
+
+    ``principals.json`` next to the store maps a source to the identities that
+    belong to the person running the flow, e.g.
+    ``{"photon": ["+46…4206"], "discord": ["2367…"]}``. Every other chat is
+    somebody else's conversation and is never a target for a flow answer.
+    """
+    path = db_path().parent / "principals.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    table: dict[str, list[str]] = {}
+    for source, entries in data.items():
+        if isinstance(entries, list):
+            table[str(source)] = [str(item).strip() for item in entries if str(item).strip()]
+    return table
+
+
+def identity_is_principal(source: str, session_key: str, table: dict[str, list[str]]) -> bool:
+    key = (session_key or "").strip()
+    if not key:
+        return False
+    for entry in table.get(source, []):
+        if key == entry or key.endswith(entry) or key.endswith(f";{entry}"):
+            return True
+    return False
+
+
+def delivery_target_for_session(
+    profile: str,
+    session_id: str,
+    table: dict[str, list[str]] | None = None,
+) -> tuple[str, str]:
+    """``('deliver'|'redirect'|'block', reason)`` for one card's session.
+
+    A flow answer is work for the agent, so it may only land in the human's own
+    surface. A chat session that belongs to somebody else is redirected: the
+    answer is worked in an attended session instead of being replied into that
+    person's conversation, where it read as unexplained technical chatter.
+    """
+    source, key = session_identity(profile, session_id)
+    if source == "cron":
+        return "block", (
+            "the session belongs to a scheduled job (source=cron) and cannot "
+            "run an answer from the flow"
+        )
+    if not source or source not in HUMAN_CHAT_SOURCES:
+        return "deliver", ""
+    if identity_is_principal(source, key, principals() if table is None else table):
+        return "deliver", ""
+    return "redirect", (
+        f"source={source}: the session belongs to another person's conversation, "
+        "so an answer from the flow must not be replied into it"
+    )
+
+
+def recent_work_session(profile: str, exclude: str = "") -> str:
+    """The most recent attended session that can receive a redirected answer."""
+    path = session_db_path(profile)
+    if not path.is_file():
+        return ""
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+            order = "last_activity_at" if "last_activity_at" in columns else "started_at"
+            rows = conn.execute(
+                f"SELECT id, source FROM sessions ORDER BY {order} DESC LIMIT 80"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return ""
+    for sid, source in rows:
+        source = str(source or "")
+        if not sid or str(sid) == exclude:
+            continue
+        if source in HUMAN_CHAT_SOURCES or source in ("cron", "subagent"):
+            continue
+        return str(sid)
+    return ""
+
+
+def set_delivery_target(
+    card_ids: list[str],
+    target: str,
+    detail: str = "",
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    """Record the session the answer was actually delivered into."""
+    if not card_ids:
+        return
+    own = conn is None
+    conn = conn or connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ts = now()
+            for card_id in card_ids:
+                conn.execute(
+                    "UPDATE cards SET delivery_target=?, updated_at=? WHERE id=?",
+                    (target, ts, card_id),
+                )
+                if detail:
+                    conn.execute(
+                        "INSERT INTO card_events(card_id, ts, kind, detail) VALUES(?,?,?,?)",
+                        (card_id, ts, "delivery_redirect", detail),
+                    )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        if own:
+            conn.close()
+
+
 def iso(ts: float | None) -> str:
     if not ts:
         return ""
@@ -508,6 +664,7 @@ _CARD_MIGRATIONS = (
     ("answered_profile", "TEXT NOT NULL DEFAULT ''"),
     ("session_unbound", "INTEGER NOT NULL DEFAULT 0"),
     ("consent_recovery_via", "TEXT NOT NULL DEFAULT ''"),
+    ("delivery_target", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -2284,12 +2441,13 @@ def confirm_admissions(
     unconfirmed: list[tuple[str, str]] = []
     try:
         rows = conn.execute(
-            """SELECT id, profile, session_id, last_delivery_at, delivery_attempts
+            """SELECT id, profile, session_id, last_delivery_at, delivery_attempts,
+                      COALESCE(NULLIF(delivery_target, ''), session_id) AS effective_session
                FROM cards WHERE delivery_state='admitted' AND closed_at IS NULL"""
         ).fetchall()
         by_profile: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
-            if row["profile"] and row["session_id"]:
+            if row["profile"] and row["effective_session"]:
                 by_profile.setdefault(row["profile"], []).append(row)
         for profile, group in by_profile.items():
             db = _state_db(profile)
@@ -2309,7 +2467,7 @@ def confirm_admissions(
                         f"""SELECT {text_expr}, timestamp FROM messages
                             WHERE session_id=? AND role='assistant' AND timestamp>=?
                             {active_clause} ORDER BY timestamp DESC LIMIT 20""",
-                        (row["session_id"], since),
+                        (row["effective_session"], since),
                     ).fetchall()
                     reply = None
                     refusal = None
@@ -2336,7 +2494,7 @@ def confirm_admissions(
                     activity = sessions.execute(
                         f"""SELECT MAX(timestamp) FROM messages
                             WHERE session_id=? AND timestamp>=?{active_clause}""",
-                        (row["session_id"], since),
+                        (row["effective_session"], since),
                     ).fetchone()
                     last_activity = (
                         float(activity[0]) if activity and activity[0] is not None else None

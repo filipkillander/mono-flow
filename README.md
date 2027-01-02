@@ -312,11 +312,21 @@ shared store's rows for this profile across.
 What a user should know before installing:
 
 - **Local data it reads and writes.** One SQLite store per profile at
-  `<profile home>/mono-flow/flow.db`. It also reads profile session ledgers
-  (`~/.hermes/profiles/<profile>/state.db`, and `~/.hermes/state.db` for the
-  default profile; read-only): `sessions.id` and `sessions.source` to validate
-  and label a card, and `messages` to confirm an answer was admitted. It never
-  rewrites a session transcript.
+  `<profile home>/mono-flow/flow.db`, plus an optional `principals.json` beside
+  it naming the chat identities that are the human's own. It also reads profile
+  session ledgers (`~/.hermes/profiles/<profile>/state.db`, and
+  `~/.hermes/state.db` for the default profile; read-only): `sessions.id`,
+  `sessions.source` and `sessions.session_key` to validate and label a card, and
+  `messages` to confirm an answer was admitted. It never rewrites a session
+  transcript.
+- **An answer never lands in someone else's chat.** A card's session is where
+  the question came from, which is not always the person running the flow. When
+  that session is a chat source (photon, iMessage, sms, Discord, WhatsApp,
+  Signal, Telegram, Slack, Teams, Matrix) whose peer is not listed in
+  `principals.json`, the answer is redirected into the most recent attended
+  (non-chat) session instead, the card records `delivery_target`, and the
+  confirmation proof is read from that session. Without an attended session the
+  card ends `undeliverable`; nothing is written into the other person's thread.
 - **How an answer is delivered.** The heartbeat (inside the backend, every
   `MONO_FLOW_TICK` seconds) calls Hermes' attended dashboard websocket
   (`session.resume` + `prompt.submit`) with the dashboard's own loopback session

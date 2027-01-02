@@ -176,20 +176,38 @@ def _deliver_once() -> int:
     # explicit consent may start one.
     allow_recovery = all(bool(card.get("consent_recovery")) for card in cards)
     # A scheduled job chat only runs its own job. Sending a flow answer
-    # there only gives a rejection, which used to look like a delivery. Refuse
-    # here instead and leave a visible, terminal reason.
-    if core.session_source(profile, session_id) == "cron":
-        reason = (
-            "the session belongs to a scheduled job (source=cron) and cannot "
-            "run an answer from the flow"
-        )
+    # there only gives a rejection, which used to look like a delivery. The same
+    # question decides chat sessions: an answer may only land in the human's own
+    # conversation. Another person's chat is redirected to an attended session,
+    # because replying there showed them unexplained technical chatter.
+    decision, reason = core.delivery_target_for_session(profile, session_id)
+    target_session = session_id
+    redirect_note = ""
+    if decision == "block":
         core.mark_rejected(ids, reason)
         _log(f"rejected profile={profile} session={session_id} cards={ids}: {reason}")
         return len(ids)
+    if decision == "redirect":
+        target_session = core.recent_work_session(profile, exclude=session_id)
+        if not target_session:
+            core.mark_undeliverable(
+                ids, f"{reason}; no attended session is available to redirect it to"
+            )
+            _log(f"undeliverable profile={profile} session={session_id} cards={ids}: {reason}")
+            return len(ids)
+        core.set_delivery_target(ids, target_session, reason)
+        redirect_note = (
+            "[mono-flow] This answer was kept out of another person's chat: "
+            f"{reason}. Work it here instead and do not write anything into that chat."
+        )
+        _log(f"redirected profile={profile} session={session_id} -> {target_session} cards={ids}")
     # No busy lock: the answer is sent with `queued=True` and placed behind a
     # running turn instead of waiting it out.
     try:
-        rc, tail = _ws_deliver(profile, session_id, _prompt(cards), allow_recovery=allow_recovery)
+        prompt = _prompt(cards)
+        if redirect_note:
+            prompt = f"{redirect_note}\n\n{prompt}"
+        rc, tail = _ws_deliver(profile, target_session, prompt, allow_recovery=allow_recovery)
     except Exception as exc:  # noqa: BLE001 - the heartbeat must survive one bad spawn
         core.mark_delivery(ids, False, f"{type(exc).__name__}: {exc}")
         _log(f"failed profile={profile} session={session_id} cards={ids}: {exc}")
